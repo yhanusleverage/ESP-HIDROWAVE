@@ -139,7 +139,8 @@
     "auto_enabled,base_dose,volume,total_ml,kp,ec_setpoint,tolerance," \
     "intervalo_auto_ec,tempo_recirculacao,nutrients," \
     "dilution_auto_enabled,dilution_drain_relay,dilution_fill_relay," \
-    "dilution_drain_slave_mac,dilution_fill_slave_mac,dilution_max_volume_l," \
+    "dilution_drain_slave_mac,dilution_fill_slave_mac," \
+    "dilution_drain_mates,dilution_fill_mates,dilution_max_volume_l," \
     "flowmeter_pulses_per_liter,dilution_fill_flow_lps," \
     "aggressiveness,consumo_24h,pulse_ml,pulse_gap_sec"
 #endif

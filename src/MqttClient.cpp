@@ -91,6 +91,14 @@ bool MqttClientWrapper::subscribeInboundTopics() {
             ok = false;
         }
     }
+    if (pumpQuantityTopic.length() > 0) {
+        if (mqtt.subscribe(pumpQuantityTopic.c_str(), 1)) {
+            Serial.printf("[MQTT] subscribe pump_quantity QoS1 %s\n", pumpQuantityTopic.c_str());
+        } else {
+            Serial.println("[MQTT] subscribe pump_quantity failed");
+            ok = false;
+        }
+    }
     if (rulesWildcardTopic.length() > 0) {
         if (mqtt.subscribe(rulesWildcardTopic.c_str(), 1)) {
             Serial.printf("[MQTT] subscribe rules/# QoS1 %s\n", rulesWildcardTopic.c_str());
@@ -120,6 +128,7 @@ bool MqttClientWrapper::begin(const String& id) {
     ecConfigTopic = String("hidrowave/") + deviceId + "/ec/config";
     phConfigTopic = String("hidrowave/") + deviceId + "/ph/config";
     circConfigTopic = String("hidrowave/") + deviceId + "/circ/config";
+    pumpQuantityTopic = String("hidrowave/") + deviceId + "/pump_quantity";
     rulesWildcardTopic = String("hidrowave/") + deviceId + "/rules/#";
     rulesManifestTopic = String("hidrowave/") + deviceId + "/rules/manifest";
     procedureCmdTopic = String("hidrowave/") + deviceId + "/procedure/cmd";

@@ -3870,6 +3870,31 @@ bool SupabaseClient::getECConfigFromSupabase(ECConfig& config) {
     }
     config.dilution_drain_relay = configObj["dilution_drain_relay"] | -1;
     config.dilution_fill_relay = configObj["dilution_fill_relay"] | -1;
+    for (int i = 0; i < 3; ++i) {
+        config.dilution_drain_mates[i] = -1;
+        config.dilution_fill_mates[i] = -1;
+    }
+    auto takeMates = [](JsonObject obj, const char* key, int* dst) {
+        if (!obj.containsKey(key) || !obj[key].is<JsonArray>()) {
+            return;
+        }
+        int n = 0;
+        for (JsonVariant v : obj[key].as<JsonArray>()) {
+            if (n >= 3) {
+                break;
+            }
+            const int r = v.as<int>();
+            if (r >= 0 && r <= 7) {
+                dst[n++] = r;
+            }
+        }
+    };
+    config.dilution_mates_set = configObj.containsKey("dilution_drain_mates") ||
+                                configObj.containsKey("dilution_fill_mates");
+    if (config.dilution_mates_set) {
+        takeMates(configObj, "dilution_drain_mates", config.dilution_drain_mates);
+        takeMates(configObj, "dilution_fill_mates", config.dilution_fill_mates);
+    }
     if (configObj.containsKey("dilution_drain_slave_mac") && !configObj["dilution_drain_slave_mac"].isNull()) {
         config.dilution_drain_slave_mac = configObj["dilution_drain_slave_mac"].as<String>();
     }
@@ -4208,8 +4233,8 @@ bool SupabaseClient::getPHConfigFromSupabase(PHConfig& config) {
     JsonObject o = arr[0];
     config.ph_setpoint = o["ph_setpoint"] | 6.0;
     config.ph_tolerance = o["ph_tolerance"] | 0.2;
-    config.flow_rate_ph_up = o["flow_rate_ph_up"] | 1.0;
-    config.flow_rate_ph_down = o["flow_rate_ph_down"] | 1.0;
+    config.flow_rate_ph_up = o["flow_rate_ph_up"] | 0.0;
+    config.flow_rate_ph_down = o["flow_rate_ph_down"] | 0.0;
     config.volume = o["volume"] | 100.0;
     config.ml_per_ph_unit = o["ml_per_ph_unit"] | 2.0;
     config.ml_per_ph_unit_acid = o["ml_per_ph_unit_acid"] | config.ml_per_ph_unit;

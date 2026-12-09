@@ -597,7 +597,7 @@ void HmiUartBridge::publishLoopCfg() {
         return;
     }
     HydroControl& hydro = *ctx_.hydro;
-    StaticJsonDocument<1024> doc;
+    StaticJsonDocument<1280> doc;
     doc["t"] = "loop_cfg";
     doc["maxStepEc"] = hydro.getMaxStepEcFraction();
     doc["maxStepPh"] = hydro.getPhAggressiveness();
@@ -628,12 +628,58 @@ void HmiUartBridge::publishLoopCfg() {
     doc["dilDrainR"] = hydro.getDilutionDrainRelay();
     doc["dilFillMac"] = hydro.getDilutionFillSlaveMac();
     doc["dilFillR"] = hydro.getDilutionFillRelay();
+    JsonArray drainX = doc.createNestedArray("dilDrainX");
+    JsonArray fillX = doc.createNestedArray("dilFillX");
+    for (int i = 0; i < 3; ++i) {
+        const int d = hydro.getDilutionDrainMates()[i];
+        const int f = hydro.getDilutionFillMates()[i];
+        if (d >= 0 && d <= 7) {
+            drainX.add(d);
+        }
+        if (f >= 0 && f <= 7) {
+            fillX.add(f);
+        }
+    }
     Serial.printf("[HMI UART] loop_cfg Aec=%.2f Aph=%.2f cons=%d/%d\n",
                   hydro.getMaxStepEcFraction(),
                   hydro.getPhAggressiveness(),
                   hydro.isConsumoEc24hEnabled() ? 1 : 0,
                   hydro.isConsumoPh24hEnabled() ? 1 : 0);
     emitJson(doc);
+}
+
+void HmiUartBridge::publishPumpQty(const char* mqttJson, size_t length) {
+    if (!ready_ || mqttJson == nullptr || length == 0) {
+        return;
+    }
+    DynamicJsonDocument src(1536);
+    if (deserializeJson(src, mqttJson, length)) {
+        Serial.println("[HMI UART] pump_qty MQTT JSON inválido");
+        return;
+    }
+    JsonArray in = src["pumps"].as<JsonArray>();
+    if (in.isNull()) {
+        Serial.println("[HMI UART] pump_qty sin pumps[]");
+        return;
+    }
+    StaticJsonDocument<768> doc;
+    doc["t"] = "pump_qty";
+    JsonArray out = doc.createNestedArray("pumps");
+    int n = 0;
+    for (JsonObject p : in) {
+        // MQTT/bridge: relay 0..7; UART HMI (paridad plant_cfg): relay 1..6
+        const int relay0 = p["relay"] | -1;
+        if (relay0 < 0 || relay0 > 5) {
+            continue;
+        }
+        const float totalMl = p["totalMl"] | 0.0f;
+        JsonObject o = out.createNestedObject();
+        o["relay"] = relay0 + 1;
+        o["totalMl"] = totalMl;
+        ++n;
+    }
+    emitJson(doc);
+    Serial.printf("[HMI UART] pump_qty pumps=%d\n", n);
 }
 
 void HmiUartBridge::publishConfigHeartbeat() {
@@ -870,6 +916,29 @@ bool HmiUartBridge::handleLoopControl(JsonDocument& doc) {
             fillR = doc["dilFillR"] | -1;
         }
         hydro.setDilutionSlaveRelays(drainMac, drainR, fillMac, fillR);
+        int drainMates[3] = {-1, -1, -1};
+        int fillMates[3] = {-1, -1, -1};
+        auto takeMates = [](JsonArray arr, int* dst) {
+            int n = 0;
+            for (JsonVariant v : arr) {
+                if (n >= 3) {
+                    break;
+                }
+                const int r = v.as<int>();
+                if (r >= 0 && r <= 7) {
+                    dst[n++] = r;
+                }
+            }
+        };
+        if (doc.containsKey("dilDrainX") && doc["dilDrainX"].is<JsonArray>()) {
+            takeMates(doc["dilDrainX"].as<JsonArray>(), drainMates);
+        }
+        if (doc.containsKey("dilFillX") && doc["dilFillX"].is<JsonArray>()) {
+            takeMates(doc["dilFillX"].as<JsonArray>(), fillMates);
+        }
+        if (doc.containsKey("dilDrainX") || doc.containsKey("dilFillX")) {
+            hydro.setDilutionMates(drainMates, fillMates);
+        }
     }
     bool ecBandOk = false;
     bool phBandOk = false;
@@ -1372,6 +1441,12 @@ struct StepLine {
     char until[16];
     char mac[18];
     int relay;
+    int mates[3];
+    bool whileOn;
+    bool arriveOn;
+    bool mateWhile[3];
+    bool mateArrive[3];
+    uint8_t mateN;
 };
 
 struct RuleSnap {
@@ -1479,6 +1554,13 @@ void pushStep(RuleSnap &snap, const char *name, const char *until, const char *m
     }
     copyClip(s.mac, sizeof(s.mac), mac ? mac : "");
     s.relay = relay;
+    s.whileOn = true;
+    s.arriveOn = false;
+    s.mateN = 0;
+    for (uint8_t i = 0; i < 3; ++i) {
+        s.mateWhile[i] = true;
+        s.mateArrive[i] = false;
+    }
     snap.n++;
 }
 
@@ -1527,7 +1609,9 @@ void stepsFromScript(const String &json, RuleSnap &snap) {
             until.toLowerCase();
             until.trim();
             JsonArray body = ij["body"].as<JsonArray>();
-            int relay = -1;
+            int found[4] = {-1, -1, -1, -1};
+            bool foundOn[4] = {true, true, true, true};
+            int foundN = 0;
             char name[40] = {};
             JsonObject picked;
             if (!body.isNull()) {
@@ -1541,24 +1625,77 @@ void stepsFromScript(const String &json, RuleSnap &snap) {
                             target = thenArr[0].as<JsonObject>();
                         }
                     }
+                    String action = target["action"] | "";
+                    action.toLowerCase();
+                    if (action.length() && action != "on" && action != "off" && action != "toggle") {
+                        continue;
+                    }
                     const int r = readRelayNumber(target);
-                    if (r >= 0) {
-                        relay = r;
+                    if (r < 0 || foundN >= 4) {
+                        continue;
+                    }
+                    const bool on = action.length() == 0 || action == "on" || action == "toggle";
+                    bool dup = false;
+                    for (int i = 0; i < foundN; ++i) {
+                        if (found[i] == r) {
+                            foundOn[i] = on;
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) {
+                        continue;
+                    }
+                    foundOn[foundN] = on;
+                    found[foundN++] = r;
+                    if (foundN == 1) {
                         picked = target;
                         relayCaption(target, r, name, sizeof(name));
-                        break;
                     }
                 }
             }
-            if (relay >= 0) {
+            if (foundN > 0) {
                 char mac[18];
                 readMac(picked, mac, sizeof(mac));
-                pushStep(snap, name, until.c_str(), mac, relay);
+                pushStep(snap, name, until.c_str(), mac, found[0]);
+                StepLine &s = snap.steps[snap.n - 1];
+                s.whileOn = foundOn[0];
+                s.arriveOn = false;
+                for (int i = 1; i < foundN && s.mateN < 3; ++i) {
+                    s.mates[s.mateN] = found[i];
+                    s.mateWhile[s.mateN] = foundOn[i];
+                    s.mateArrive[s.mateN] = false;
+                    s.mateN++;
+                }
             }
             continue;
         }
         String actName = ij["action"] | "";
         actName.toLowerCase();
+        if ((actName == "on" || actName == "off" || actName == "toggle") && snap.n > 0) {
+            JsonObject act = ij["actuator"].as<JsonObject>();
+            JsonObject target = act.isNull() ? ij : act;
+            const int relay = readRelayNumber(target);
+            if (relay >= 0) {
+                StepLine &s = snap.steps[snap.n - 1];
+                const bool on = actName == "on" || actName == "toggle";
+                if (s.relay == relay) {
+                    s.arriveOn = on;
+                    continue;
+                }
+                bool mateHit = false;
+                for (uint8_t m = 0; m < s.mateN; ++m) {
+                    if (s.mates[m] == relay) {
+                        s.mateArrive[m] = on;
+                        mateHit = true;
+                        break;
+                    }
+                }
+                if (mateHit) {
+                    continue;
+                }
+            }
+        }
         if (actName == "off") {
             continue;
         }
@@ -1597,6 +1734,32 @@ void stepsFromFsm(const String &json, RuleSnap &snap) {
         char mac[18];
         readMac(o, mac, sizeof(mac));
         pushStep(snap, name, until, mac, relay);
+        if (snap.n > 0) {
+            StepLine &s = snap.steps[snap.n - 1];
+            if (!o["while_on"].isNull()) {
+                s.whileOn = (o["while_on"] | 1) != 0;
+            }
+            if (!o["arrive_on"].isNull()) {
+                s.arriveOn = (o["arrive_on"] | 0) != 0;
+            }
+            JsonArray mates = o["mates"].as<JsonArray>();
+            if (!mates.isNull()) {
+                for (JsonVariant mv : mates) {
+                    if (s.mateN >= 3) {
+                        break;
+                    }
+                    JsonObject mo = mv.as<JsonObject>();
+                    const int mr = mv.is<JsonObject>() ? readRelayNumber(mo) : mv.as<int>();
+                    if (mr < 0 || mr > 7 || mr == s.relay) {
+                        continue;
+                    }
+                    s.mates[s.mateN] = mr;
+                    s.mateWhile[s.mateN] = !mv.is<JsonObject>() || mo["while_on"].isNull() || (mo["while_on"] | 1) != 0;
+                    s.mateArrive[s.mateN] = mv.is<JsonObject>() && !mo["arrive_on"].isNull() && (mo["arrive_on"] | 0) != 0;
+                    s.mateN++;
+                }
+            }
+        }
     }
 }
 
@@ -1686,7 +1849,7 @@ void HmiUartBridge::sendRulesList() {
             fillSnap(rule, snap);
             const char *name = rule.name.length() ? rule.name.c_str() : rule.id.c_str();
             logRuleLine(name, snap.level, rule.enabled);
-            StaticJsonDocument<1400> doc;
+            StaticJsonDocument<2400> doc;
             doc["t"] = "rule";
             doc["id"] = rule.id;
             doc["name"] = name;
@@ -1700,6 +1863,18 @@ void HmiUartBridge::sendRulesList() {
                 slot["r"] = snap.steps[i].relay;
                 slot["mac"] = snap.steps[i].mac;
                 slot["until"] = snap.steps[i].until;
+                slot["w"] = snap.steps[i].whileOn ? 1 : 0;
+                slot["a"] = snap.steps[i].arriveOn ? 1 : 0;
+                if (snap.steps[i].mateN > 0) {
+                    JsonArray mates = slot.createNestedArray("mates");
+                    JsonArray mateWait = slot.createNestedArray("mw");
+                    JsonArray mateArrive = slot.createNestedArray("ma");
+                    for (uint8_t m = 0; m < snap.steps[i].mateN && m < 3; ++m) {
+                        mates.add(snap.steps[i].mates[m]);
+                        mateWait.add(snap.steps[i].mateWhile[m] ? 1 : 0);
+                        mateArrive.add(snap.steps[i].mateArrive[m] ? 1 : 0);
+                    }
+                }
             }
             emitJson(doc);
             sent++;
@@ -1748,9 +1923,61 @@ bool HmiUartBridge::handleRuleCreate(JsonDocument &doc) {
         return false;
     }
     const char *keepId = doc["id"] | "";
+    int extra[3] = {-1, -1, -1};
+    int extra2[3] = {-1, -1, -1};
+    uint8_t extraN = 0;
+    uint8_t extra2N = 0;
+    auto takeMates = [](JsonArray arr, int *dst, uint8_t &n) {
+        if (arr.isNull()) {
+            return;
+        }
+        for (JsonVariant v : arr) {
+            if (n >= 3) {
+                break;
+            }
+            const int r = v.as<int>();
+            if (r < 0 || r > 7) {
+                continue;
+            }
+            dst[n++] = r;
+        }
+    };
+    takeMates(doc["extra"].as<JsonArray>(), extra, extraN);
+    takeMates(doc["extra2"].as<JsonArray>(), extra2, extra2N);
+    auto flagOf = [](JsonVariant v, bool fallback) {
+        if (v.isNull()) {
+            return fallback;
+        }
+        return v.as<int>() != 0;
+    };
+    uint8_t extraWhile[3] = {1, 1, 1};
+    uint8_t extraArrive[3] = {0, 0, 0};
+    uint8_t extraWhile2[3] = {1, 1, 1};
+    uint8_t extraArrive2[3] = {0, 0, 0};
+    auto takeFlags = [](JsonArray arr, uint8_t *dst, uint8_t n) {
+        if (arr.isNull() || !dst) {
+            return;
+        }
+        uint8_t i = 0;
+        for (JsonVariant v : arr) {
+            if (i >= n || i >= 3) {
+                break;
+            }
+            dst[i++] = v.as<int>() != 0 ? 1 : 0;
+        }
+    };
+    takeFlags(doc["extraW"].as<JsonArray>(), extraWhile, extraN);
+    takeFlags(doc["extraA"].as<JsonArray>(), extraArrive, extraN);
+    takeFlags(doc["extraW2"].as<JsonArray>(), extraWhile2, extra2N);
+    takeFlags(doc["extraA2"].as<JsonArray>(), extraArrive2, extra2N);
     return ctx_.applyRuleCreateFn(name, mac, relay, until, relay2,
                                   (until2 && until2[0]) ? until2 : nullptr,
-                                  (keepId && keepId[0]) ? keepId : nullptr);
+                                  (keepId && keepId[0]) ? keepId : nullptr,
+                                  extra, extraN, extra2, extra2N,
+                                  flagOf(doc["w"], true), flagOf(doc["a"], false),
+                                  extraWhile, extraArrive,
+                                  flagOf(doc["w2"], true), flagOf(doc["a2"], false),
+                                  extraWhile2, extraArrive2);
 }
 
 bool HmiUartBridge::handleRelayRename(JsonDocument &doc) {

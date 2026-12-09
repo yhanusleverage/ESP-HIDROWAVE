@@ -163,6 +163,46 @@ bool TankProcedureFsmManager::parseFsmObject(const JsonObject& fsm, TankProcedur
         }
         a.relay = readRelayNumberField(o);
         a.targetDeviceId = readSlaveMacField(o);
+        a.mateN = 0;
+        a.mates[0] = a.mates[1] = a.mates[2] = -1;
+        JsonArray mateArr = o["mates"].as<JsonArray>();
+        if (!mateArr.isNull()) {
+            for (JsonVariant mv : mateArr) {
+                if (a.mateN >= 3) {
+                    break;
+                }
+                int mr = -1;
+                if (mv.is<JsonObject>()) {
+                    mr = readRelayNumberField(mv.as<JsonObject>());
+                } else {
+                    mr = mv.as<int>();
+                }
+                if (mr < 0 || mr > 7 || mr == a.relay) {
+                    continue;
+                }
+                bool dup = false;
+                for (uint8_t mi = 0; mi < a.mateN; ++mi) {
+                    if (a.mates[mi] == mr) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    const uint8_t slot = a.mateN++;
+                    a.mates[slot] = mr;
+                    if (mv.is<JsonObject>()) {
+                        JsonObject mo = mv.as<JsonObject>();
+                        a.mateWhile[slot] = mo["while_on"] | true;
+                        a.mateArrive[slot] = mo["arrive_on"] | false;
+                    } else {
+                        a.mateWhile[slot] = true;
+                        a.mateArrive[slot] = false;
+                    }
+                }
+            }
+        }
+        a.whileOn = o["while_on"] | true;
+        a.arriveOn = o["arrive_on"] | false;
         a.until = o["until"] | "";
         a.until.toLowerCase();
         a.timeoutSec = o["timeout_s"] | o["timeout_sec"] | 1800;
@@ -258,7 +298,6 @@ bool TankProcedureFsmManager::inferFromScript(const JsonObject& ruleJson, TankPr
         if (act.timeoutSec == 0) {
             act.timeoutSec = 1800;
         }
-
         auto applyRelayObj = [&](JsonObject bi, bool preferOn) -> bool {
             if (bi.isNull()) {
                 return false;
@@ -285,18 +324,33 @@ bool TankProcedureFsmManager::inferFromScript(const JsonObject& ruleJson, TankPr
                     return false;
                 }
             }
-            // preferOn: solo aceptar ON/toggle; si false, aceptar cualquier action
-            if (preferOn && action != "on" && action != "toggle") {
-                // guardar candidato OFF pero seguir buscando ON
-                if (act.relay < 0) {
-                    act.relay = relay;
-                    act.targetDeviceId = mac;
+            const bool on = action == "on" || action == "toggle";
+            if (act.relay < 0) {
+                act.relay = relay;
+                act.targetDeviceId = mac;
+                act.whileOn = on;
+                act.arriveOn = false;
+            } else if (relay == act.relay) {
+                act.whileOn = on;
+            } else {
+                int found = -1;
+                for (uint8_t mi = 0; mi < act.mateN; ++mi) {
+                    if (act.mates[mi] == relay) {
+                        found = static_cast<int>(mi);
+                        break;
+                    }
                 }
-                return false;
+                if (found >= 0) {
+                    act.mateWhile[found] = on;
+                } else if (act.mateN < 3) {
+                    const uint8_t slot = act.mateN++;
+                    act.mates[slot] = relay;
+                    act.mateWhile[slot] = on;
+                    act.mateArrive[slot] = false;
+                }
             }
-            act.relay = relay;
-            act.targetDeviceId = mac;
-            return action == "on" || action == "toggle" || !preferOn;
+            (void)preferOn;
+            return true;
         };
 
         JsonArray body = ij["body"].as<JsonArray>();
@@ -310,7 +364,7 @@ bool TankProcedureFsmManager::inferFromScript(const JsonObject& ruleJson, TankPr
                     continue;
                 }
                 if (applyRelayObj(bi, true)) {
-                    break;  // ON encontrado
+                    continue;
                 }
                 // Formato legado: if/then con relay dentro
                 String bt = bi["type"] | "";
@@ -340,8 +394,9 @@ bool TankProcedureFsmManager::inferFromScript(const JsonObject& ruleJson, TankPr
             Serial.println("[PROC] infer: >2 while water_level — usar primeros 2");
             break;
         }
-        Serial.printf("[PROC] infer step[%d] until=%s R%d mac=%s\n",
-                      stepN, act.until.c_str(), act.relay, act.targetDeviceId.c_str());
+        Serial.printf("[PROC] infer step[%d] until=%s R%d +%u mac=%s\n",
+                      stepN, act.until.c_str(), act.relay, static_cast<unsigned>(act.mateN),
+                      act.targetDeviceId.c_str());
         if (act.targetDeviceId.isEmpty()) {
             Serial.print("[PROC] infer WARN body[0]=");
             if (!body.isNull() && body.size() > 0) {
@@ -354,6 +409,39 @@ bool TankProcedureFsmManager::inferFromScript(const JsonObject& ruleJson, TankPr
         steps[stepN] = act;
         untils[stepN] = value;
         stepN++;
+    }
+
+    int curStep = -1;
+    for (JsonObject ij : instrs) {
+        String type = ij["type"] | "";
+        type.toLowerCase();
+        if (type == "while") {
+            JsonObject cond = ij["condition"].as<JsonObject>();
+            String sensor = cond.isNull() ? String("") : String(cond["sensor"] | "");
+            sensor.toLowerCase();
+            if (sensor == "water_level" && curStep + 1 < stepN) {
+                curStep++;
+            }
+            continue;
+        }
+        if (curStep < 0 || type != "relay_action") {
+            continue;
+        }
+        const int relay = readRelayNumberField(ij);
+        String action = ij["action"] | "off";
+        action.toLowerCase();
+        const bool on = action == "on" || action == "toggle";
+        TankActuatorSpec& act = steps[curStep];
+        if (act.relay == relay) {
+            act.arriveOn = on;
+            continue;
+        }
+        for (uint8_t mi = 0; mi < act.mateN; ++mi) {
+            if (act.mates[mi] == relay) {
+                act.mateArrive[mi] = on;
+                break;
+            }
+        }
     }
 
     if (stepN == 0) {
@@ -612,6 +700,28 @@ void TankProcedureFsmManager::relaySet(TankProcedureInstance& p, const TankActua
         return;
     }
     relayFn(spec.relay, on, spec.targetDeviceId, 0, p.priority, p.ruleId);
+    for (uint8_t i = 0; i < spec.mateN && i < 3; ++i) {
+        if (spec.mates[i] < 0 || spec.mates[i] > 7 || spec.mates[i] == spec.relay) {
+            continue;
+        }
+        relayFn(spec.mates[i], on, spec.targetDeviceId, 0, p.priority, p.ruleId);
+    }
+}
+
+void TankProcedureFsmManager::applyPhase(TankProcedureInstance& p, const TankActuatorSpec& spec,
+                                         bool waiting, RelayFn relayFn) {
+    if (!relayFn || spec.relay < 0) {
+        return;
+    }
+    relayFn(spec.relay, waiting ? spec.whileOn : spec.arriveOn, spec.targetDeviceId, 0, p.priority,
+            p.ruleId);
+    for (uint8_t i = 0; i < spec.mateN && i < 3; ++i) {
+        if (spec.mates[i] < 0 || spec.mates[i] > 7 || spec.mates[i] == spec.relay) {
+            continue;
+        }
+        const bool on = waiting ? spec.mateWhile[i] : spec.mateArrive[i];
+        relayFn(spec.mates[i], on, spec.targetDeviceId, 0, p.priority, p.ruleId);
+    }
 }
 
 void TankProcedureFsmManager::forceOff(TankProcedureInstance& p, RelayFn relayFn) {
@@ -671,21 +781,21 @@ void TankProcedureFsmManager::startRunning(TankProcedureInstance& p, const Syste
         setPhase(p, TankProcPhase::Fill, "start");
         if (!guardActive(state, p.fill)) {
             // ya en until → complete inmediato
-            forceOff(p, relayFn);
+            applyPhase(p, p.fill, false, relayFn);
             releaseGate(p);
             setPhase(p, TankProcPhase::Complete, "already_at_until");
             notifyFinished(p, "completed", "end");
             return;
         }
-        relaySet(p, p.fill, true, relayFn);
+        applyPhase(p, p.fill, true, relayFn);
         p.actuatorOn = true;
         return;
     }
     // Drain first (drain_only o full)
     setPhase(p, TankProcPhase::Drain, "start");
     if (!guardActive(state, p.drain)) {
-        // ya vacío → skip a Fill o Complete
-        relaySet(p, p.drain, false, relayFn);
+        // ya vacío → estado de llegada y, si hay segundo paso, seguir
+        applyPhase(p, p.drain, false, relayFn);
         if (p.kind == TankProcKind::DrainOnly) {
             releaseGate(p);
             setPhase(p, TankProcPhase::Complete, "already_empty");
@@ -694,17 +804,17 @@ void TankProcedureFsmManager::startRunning(TankProcedureInstance& p, const Syste
         }
         setPhase(p, TankProcPhase::Fill, "skip_drain");
         if (!guardActive(state, p.fill)) {
-            forceOff(p, relayFn);
+            applyPhase(p, p.fill, false, relayFn);
             releaseGate(p);
             setPhase(p, TankProcPhase::Complete, "already_full");
             notifyFinished(p, "completed", "end");
             return;
         }
-        relaySet(p, p.fill, true, relayFn);
+        applyPhase(p, p.fill, true, relayFn);
         p.actuatorOn = true;
         return;
     }
-    relaySet(p, p.drain, true, relayFn);
+    applyPhase(p, p.drain, true, relayFn);
     p.actuatorOn = true;
 }
 
@@ -763,20 +873,20 @@ void TankProcedureFsmManager::tickOne(TankProcedureInstance& p, const SystemStat
 
     if (!guardActive(state, spec)) {
         // llegó al until
-        relaySet(p, spec, false, relayFn);
+        applyPhase(p, spec, false, relayFn);
         p.actuatorOn = false;
         Serial.printf("[PROC] exit %s rule=%s wl=%s\n", phaseName(p.phase), p.ruleId.c_str(),
                       state.water_level);
         if (p.phase == TankProcPhase::Drain && p.kind == TankProcKind::FullRecharge) {
             setPhase(p, TankProcPhase::Fill, "drain_done");
             if (!guardActive(state, p.fill)) {
-                forceOff(p, relayFn);
+                applyPhase(p, p.fill, false, relayFn);
                 releaseGate(p);
                 setPhase(p, TankProcPhase::Complete, "fill_skip");
                 notifyFinished(p, "completed", "end");
                 return;
             }
-            relaySet(p, p.fill, true, relayFn);
+            applyPhase(p, p.fill, true, relayFn);
             p.actuatorOn = true;
             return;
         }
@@ -788,7 +898,7 @@ void TankProcedureFsmManager::tickOne(TankProcedureInstance& p, const SystemStat
 
     // Keep ON (re-assert periódicamente ~ cada 2s vía tick frecuente)
     if (!p.actuatorOn) {
-        relaySet(p, spec, true, relayFn);
+        applyPhase(p, spec, true, relayFn);
         p.actuatorOn = true;
     }
 }

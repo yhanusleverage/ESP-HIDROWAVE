@@ -21,6 +21,11 @@ topic read hidrowave/+/command_ack
 topic read hidrowave/+/rule_executed
 topic read hidrowave/+/procedure_finished
 topic read hidrowave/+/relay/state
+# Snapshot total_ml → Master/HMI (retained)
+topic write hidrowave/+/pump_quantity
+# Downlink configs que el bridge también puede republicar
+topic write hidrowave/+/ec/config
+topic write hidrowave/+/ph/config
 
 # --- Railway / UI publish (comandos — qualquer master) ---
 user hidrowave
@@ -30,8 +35,10 @@ topic write hidrowave/+/ph/config
 topic write hidrowave/+/circ/config
 topic write hidrowave/+/rules/#
 topic write hidrowave/+/procedure/cmd
+topic write hidrowave/+/pump_quantity
 topic read hidrowave/+/#
 
 # --- Master ESP (bloco injetado por align-broker-production.sh) ---
-# Cada master precisa read explícito: command, ec/config, ph/config, circ/config, rules/#
+# Cada master precisa read explícito: command, ec/config, ph/config, circ/config, rules/#,
+# pump_quantity (snapshot total_ml → UART HMI)
 # (write hidrowave/{id}/# NÃO autoriza subscribe)

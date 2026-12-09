@@ -33,7 +33,12 @@ public:
         /** id vacío crea una regla nueva. Con id, actualiza esa regla. */
         bool (*applyRuleCreateFn)(const char* name, const char* mac, int relay,
                                   const char* until, int relay2, const char* until2,
-                                  const char* id) = nullptr;
+                                  const char* id, const int* extra, uint8_t extraN,
+                                  const int* extra2, uint8_t extra2N,
+                                  bool whileOn, bool arriveOn,
+                                  const uint8_t* extraWhile, const uint8_t* extraArrive,
+                                  bool whileOn2, bool arriveOn2,
+                                  const uint8_t* extraWhile2, const uint8_t* extraArrive2) = nullptr;
         /** Guarda el nombre Atlas en el catálogo y lo publica a la web. */
         bool (*applyRelayRenameFn)(const char* mac, int relay, const char* name) = nullptr;
     };
@@ -54,6 +59,11 @@ public:
     void publishPlantCfg();
     /** Config de malla aplicada desde la web. La HMI la pinta y no la reenvía. */
     void publishLoopCfg();
+    /**
+     * Snapshot total_ml (paridad web pump_quantity).
+     * MQTT pumps[].relay 0..5 → UART pumps[].relay 1..6 (paridad plant_cfg).
+     */
+    void publishPumpQty(const char* mqttJson, size_t length);
     /** Un bit confirmado por RELAY-ACK. No reconstruye t:slaves. */
     void notifyRelayState(const uint8_t mac[6], int relay, bool on);
     /** Empuja el catálogo de nombres de relé al HMI. */

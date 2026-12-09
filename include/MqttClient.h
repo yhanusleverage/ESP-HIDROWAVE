@@ -290,6 +290,7 @@ private:
     String ecConfigTopic;
     String phConfigTopic;
     String circConfigTopic;
+    String pumpQuantityTopic;
     String rulesWildcardTopic;
     String rulesManifestTopic;
     String procedureCmdTopic;

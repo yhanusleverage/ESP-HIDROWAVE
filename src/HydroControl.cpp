@@ -8,6 +8,8 @@
 #include <climits>
 #include <cstring>
 
+static void parseDilutionMateCsv(const String& csv, int* dst);
+
 HydroControl::HydroControl()
     : pcf1(0x20)  // Primeiro PCF8574
     , pcf2(0x24)  // Segundo PCF8574
@@ -86,8 +88,9 @@ HydroControl::HydroControl()
     autoPHIntervalSeconds = 300;
     relayPhUp = 1;
     relayPhDown = 0;
-    flowRatePhUp = 1.0f;
-    flowRatePhDown = 1.0f;
+    // 0 = bomba sem calibração de vazão (Auto pH não dosa, igual ao Auto EC)
+    flowRatePhUp = 0.0f;
+    flowRatePhDown = 0.0f;
     mlPerPhUnitAcid = 2.0f;
     mlPerPhUnitBase = 2.0f;
     phAggressiveness = 0.5f;
@@ -177,6 +180,10 @@ HydroControl::HydroControl()
     dilutionAutoEnabled = true;
     dilutionDrainRelay = DILUTION_DRAIN_RELAY_DEFAULT;
     dilutionFillRelay = DILUTION_FILL_RELAY_DEFAULT;
+    for (int i = 0; i < 3; ++i) {
+        dilutionDrainExtra[i] = -1;
+        dilutionFillExtra[i] = -1;
+    }
     dilutionMaxVolumeL = DILUTION_MAX_VOLUME_L_DEFAULT;
     dilutionFillFlowLps = DILUTION_FILL_FLOW_LPS;
     dilutionTargetL = 0.0f;
@@ -2147,6 +2154,14 @@ void HydroControl::loadECControllerConfig() {
     if (PreferencesManager::loadConfig("dil_fillMac", fillMac) && fillMac.length() > 0) {
         dilutionFillSlaveMac = fillMac;
     }
+    String drainX;
+    String fillX;
+    if (PreferencesManager::loadConfig("dil_drainX", drainX)) {
+        parseDilutionMateCsv(drainX, dilutionDrainExtra);
+    }
+    if (PreferencesManager::loadConfig("dil_fillX", fillX)) {
+        parseDilutionMateCsv(fillX, dilutionFillExtra);
+    }
     dilutionAutoEnabled = dilutionAutoEnabled || autoECEnabled;
     Serial.printf("   • dilution_auto:    %s\n", dilutionAutoEnabled ? "true" : "false");
     Serial.printf("   • dil_drain_relay:  %d\n", dilutionDrainRelay);
@@ -3242,8 +3257,9 @@ bool HydroControl::applyPhMlPerUnit(bool acid, float mlPerPh) {
 void HydroControl::setPhPumpConfig(int relayUp, int relayDown, float flowUp, float flowDown,
                                      float mlPerUnitAcid, float mlPerUnitBase, bool saveToNVS) {
     const bool relaysMoved = relayPhUp != relayUp || relayPhDown != relayDown;
-    const float nextUp = flowUp > 0 ? flowUp : 1.0f;
-    const float nextDown = flowDown > 0 ? flowDown : 1.0f;
+    // vazão ausente/0 na config remota não apaga a calibração local (nem inventa 1.0 ml/s)
+    const float nextUp = flowUp > 0.01f ? flowUp : flowRatePhUp;
+    const float nextDown = flowDown > 0.01f ? flowDown : flowRatePhDown;
     const float nextAcid = mlPerUnitAcid > 0 ? mlPerUnitAcid : 2.0f;
     const float nextBase = mlPerUnitBase > 0 ? mlPerUnitBase : 2.0f;
     const bool flowMoved = fabsf(nextUp - flowRatePhUp) >= 0.0001f
@@ -3710,6 +3726,17 @@ void HydroControl::checkAutoPH() {
     }
 
     const float flow = path == PH_PATH_BASE ? flowRatePhUp : flowRatePhDown;
+    if (!(flow > 0.01f)) {
+        static unsigned long lastNoFlowLogMs = 0;
+        const unsigned long nowMs = millis();
+        if (lastNoFlowLogMs == 0 || nowMs - lastNoFlowLogMs > 60000UL) {
+            lastNoFlowLogMs = nowMs;
+            Serial.printf("❌ [AUTO PH] Bomba %s sem vazão calibrada (Calibragem) — Auto pH não dosa com 1.0 ml/s legado\n",
+                          path == PH_PATH_BASE ? "pH+" : "pH-");
+        }
+        emitPhControllerMetric(true, false, path, nullptr, "");
+        return;
+    }
     const float mlPerL = path == PH_PATH_BASE ? mlPerPhUnitBase : mlPerPhUnitAcid;
     const float volumeL = ecController.getVolume();
     const bool commissioning = adaptivePhController.getValidLearningCycles() < 3;
@@ -3799,12 +3826,7 @@ int HydroControl::computePhOperationCycleRemainingSec() const {
 
     total += (int)phRecircSeconds;
 
-    float flow = 1.0f;
-    if (phActivePath == PH_PATH_BASE) {
-        flow = flowRatePhUp > 0.01f ? flowRatePhUp : 1.0f;
-    } else {
-        flow = flowRatePhDown > 0.01f ? flowRatePhDown : 1.0f;
-    }
+    const float flow = (phActivePath == PH_PATH_BASE) ? flowRatePhUp : flowRatePhDown;
 
     float remMl = phPulseRemainingMl;
     if (phAutoState == PH_DOSING) {
@@ -3938,6 +3960,48 @@ float HydroControl::getTDSVRef() const {
 
 // ===== Diluição EC modo A =====
 
+static void parseDilutionMateCsv(const String& csv, int* dst) {
+    for (int i = 0; i < 3; ++i) {
+        dst[i] = -1;
+    }
+    int n = 0;
+    int acc = -1;
+    bool inNum = false;
+    for (unsigned i = 0; i <= csv.length() && n < 3; ++i) {
+        const char c = i < csv.length() ? csv.charAt(i) : ',';
+        if (c >= '0' && c <= '9') {
+            if (!inNum) {
+                acc = 0;
+                inNum = true;
+            }
+            acc = acc * 10 + (c - '0');
+        } else if (c == ',' || c == ' ') {
+            if (inNum && acc >= 0 && acc <= 7) {
+                dst[n++] = acc;
+            }
+            inNum = false;
+            acc = -1;
+        }
+    }
+}
+
+static void formatDilutionMateCsv(const int* src, char* buf, size_t n) {
+    int used = 0;
+    buf[0] = '\0';
+    for (int i = 0; i < 3; ++i) {
+        if (src[i] < 0 || src[i] > 7) {
+            continue;
+        }
+        char piece[4];
+        snprintf(piece, sizeof(piece), used ? ",%d" : "%d", src[i]);
+        if (strlen(buf) + strlen(piece) + 1 >= n) {
+            break;
+        }
+        strcat(buf, piece);
+        used++;
+    }
+}
+
 void HydroControl::setDilutionAutoEnabled(bool enabled, bool saveToNVS) {
     dilutionAutoEnabled = enabled;
     if (!enabled && dilutionState != DILUTION_IDLE) {
@@ -3972,6 +4036,34 @@ void HydroControl::setDilutionSlaveRelays(const String& drainMac, int drainRelay
     }
     Serial.printf("[DILUTION] slave drain %s r%d | fill %s r%d\n",
                   drainMac.c_str(), drainRelay, fillMac.c_str(), fillRelay);
+}
+
+void HydroControl::setDilutionMates(const int drainMates[3], const int fillMates[3]) {
+    for (int i = 0; i < 3; ++i) {
+        const int d = drainMates ? drainMates[i] : -1;
+        const int f = fillMates ? fillMates[i] : -1;
+        dilutionDrainExtra[i] = (d >= 0 && d <= 7 && d != dilutionDrainRelay) ? d : -1;
+        dilutionFillExtra[i] = (f >= 0 && f <= 7 && f != dilutionFillRelay) ? f : -1;
+    }
+    char buf[16];
+    formatDilutionMateCsv(dilutionDrainExtra, buf, sizeof(buf));
+    PreferencesManager::saveConfig("dil_drainX", String(buf));
+    formatDilutionMateCsv(dilutionFillExtra, buf, sizeof(buf));
+    PreferencesManager::saveConfig("dil_fillX", String(buf));
+    Serial.printf("[DILUTION] extras drain %d,%d,%d fill %d,%d,%d\n",
+                  dilutionDrainExtra[0], dilutionDrainExtra[1], dilutionDrainExtra[2],
+                  dilutionFillExtra[0], dilutionFillExtra[1], dilutionFillExtra[2]);
+}
+
+void HydroControl::pulseDilutionSide(bool drainSide, bool on) {
+    const int* extras = drainSide ? dilutionDrainExtra : dilutionFillExtra;
+    const int primary = drainSide ? dilutionDrainRelay : dilutionFillRelay;
+    for (int i = 0; i < 3; ++i) {
+        if (extras[i] < 0 || extras[i] > 7 || extras[i] == primary) {
+            continue;
+        }
+        setDilutionRelay(extras[i], on);
+    }
 }
 
 void HydroControl::setDilutionSlaveRelayCallback(DilutionSlaveRelayCallback cb, void* userData) {
@@ -4070,11 +4162,25 @@ bool HydroControl::holdsDilutionValve(bool isLocal, const uint8_t* mac, int rela
     if (!mac) {
         return false;
     }
-    if (relay == dilutionDrainRelay && dilutionMacMatches(mac, dilutionDrainSlaveMac)) {
-        return true;
+    if (dilutionMacMatches(mac, dilutionDrainSlaveMac)) {
+        if (relay == dilutionDrainRelay) {
+            return true;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (dilutionDrainExtra[i] == relay) {
+                return true;
+            }
+        }
     }
-    if (relay == dilutionFillRelay && dilutionMacMatches(mac, dilutionFillSlaveMac)) {
-        return true;
+    if (dilutionMacMatches(mac, dilutionFillSlaveMac)) {
+        if (relay == dilutionFillRelay) {
+            return true;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (dilutionFillExtra[i] == relay) {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -4165,6 +4271,7 @@ bool HydroControl::processDilutionValveWait(unsigned long now) {
     // Fill: nunca abortar a OFF si el dreno ya salió. Reenviar ON.
     Serial.println("⚠️ [DILUTION] fill sin ACK — reintento ON (no abortar)");
     const uint32_t retryId = setDilutionRelay(dilutionFillRelay, true);
+    pulseDilutionSide(false, true);
     if (retryId == 0) {
         beginDilutionValveWait(1, dilutionFillRelay, true);
     } else {
@@ -4188,10 +4295,20 @@ uint32_t HydroControl::setDilutionRelay(int relayIndex, bool on) {
         return dilutionSlaveRelayCallback(macBytes, relayIndex, on, dilutionSlaveRelayCallbackUserData);
     };
 
-    if (relayIndex == dilutionDrainRelay && dilutionDrainSlaveMac.length() > 0) {
+    auto isMate = [](const int* extras, int relay) {
+        for (int i = 0; i < 3; ++i) {
+            if (extras[i] == relay) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if ((relayIndex == dilutionDrainRelay || isMate(dilutionDrainExtra, relayIndex)) &&
+        dilutionDrainSlaveMac.length() > 0) {
         return invokeSlave(dilutionDrainSlaveMac);
     }
-    if (relayIndex == dilutionFillRelay && dilutionFillSlaveMac.length() > 0) {
+    if ((relayIndex == dilutionFillRelay || isMate(dilutionFillExtra, relayIndex)) &&
+        dilutionFillSlaveMac.length() > 0) {
         return invokeSlave(dilutionFillSlaveMac);
     }
 
@@ -4258,7 +4375,9 @@ bool HydroControl::startEcDilution(float volumeLiters, const char* source) {
     dilutionLastPulseCount = waterFlowSensor ? waterFlowSensor->lastWindowPulses() : 0;
 
     setDilutionRelay(dilutionFillRelay, false);
+    pulseDilutionSide(false, false);
     const uint32_t drainCmd = setDilutionRelay(dilutionDrainRelay, true);
+    pulseDilutionSide(true, true);
     if (drainCmd == 0) {
         Serial.println("[DILUTION] slave dreno no aceptó comando");
         if (waterFlowSensor) {
@@ -4290,6 +4409,7 @@ bool HydroControl::startEcDilution(float volumeLiters, const char* source) {
 
 void HydroControl::finishDilutionDrainPhase() {
     setDilutionRelay(dilutionDrainRelay, false);
+    pulseDilutionSide(true, false);
     dilutionDrainMeasuredL = waterFlowSensor ? waterFlowSensor->totalLiters() : dilutionProgressL;
     if (dilutionDrainMeasuredL < 0.05f) {
         dilutionDrainMeasuredL = dilutionTargetL;
@@ -4311,6 +4431,7 @@ void HydroControl::finishDilutionDrainPhase() {
     }
 
     const uint32_t fillCmd = setDilutionRelay(dilutionFillRelay, true);
+    pulseDilutionSide(false, true);
     Serial.printf("💧 [DILUTION] Dreno OK %.2f L — repondo até nível alto\n",
                   dilutionDrainMeasuredL);
 
@@ -4355,7 +4476,9 @@ void HydroControl::emitEcDilutionEvent() {
 void HydroControl::finishDilutionSequence(bool success) {
     clearDilutionValveWait();
     setDilutionRelay(dilutionDrainRelay, false);
+    pulseDilutionSide(true, false);
     setDilutionRelay(dilutionFillRelay, false);
+    pulseDilutionSide(false, false);
     if (success) {
         emitEcDilutionEvent();
         // Recirculação pós-reposição: sempre (mínimo 1 s se config=0).
@@ -4424,6 +4547,7 @@ void HydroControl::processDilution() {
 #endif
         if (tankHigh) {
             setDilutionRelay(dilutionFillRelay, false);
+            pulseDilutionSide(false, false);
             dilutionProgressL = dilutionDrainMeasuredL;
             Serial.println("✅ [DILUTION] Reposição — nível alto alcançado");
             finishDilutionSequence(true);

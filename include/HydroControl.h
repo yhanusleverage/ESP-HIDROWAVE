@@ -339,6 +339,11 @@ public:
     String getDilutionFillSlaveMac() const { return dilutionFillSlaveMac; }
     int getDilutionDrainRelay() const { return dilutionDrainRelay; }
     int getDilutionFillRelay() const { return dilutionFillRelay; }
+    /** Hasta 3 relés extra del mismo Atlas. -1 = vacío. */
+    void setDilutionMates(const int drainMates[3], const int fillMates[3]);
+    const int *getDilutionDrainMates() const { return dilutionDrainExtra; }
+    const int *getDilutionFillMates() const { return dilutionFillExtra; }
+    void pulseDilutionSide(bool drainSide, bool on);
     /** YFB5 sesión A→B para ScriptRunner (`wait_liters`). */
     void resetFlowSession();
     float getFlowSessionLiters();
@@ -589,6 +594,8 @@ private:
     bool dilutionAutoEnabled;
     int dilutionDrainRelay;
     int dilutionFillRelay;
+    int dilutionDrainExtra[3];
+    int dilutionFillExtra[3];
     String dilutionDrainSlaveMac;
     String dilutionFillSlaveMac;
     float dilutionMaxVolumeL;

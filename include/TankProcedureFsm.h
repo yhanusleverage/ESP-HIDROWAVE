@@ -34,6 +34,15 @@ enum class TankProcKind : uint8_t {
 
 struct TankActuatorSpec {
     int relay = -1;
+    /** true = ON mientras el nivel no llega. */
+    bool whileOn = true;
+    /** true = ON cuando el nivel llega. */
+    bool arriveOn = false;
+    /** Relés extra del mismo paso, cada uno con sus dos estados. */
+    int mates[3] = {-1, -1, -1};
+    bool mateWhile[3] = {true, true, true};
+    bool mateArrive[3] = {false, false, false};
+    uint8_t mateN = 0;
     String targetDeviceId;
     String until;      // vazio | alto | …
     uint32_t timeoutSec = 1800;
@@ -101,6 +110,8 @@ private:
     void releaseGate(TankProcedureInstance& p);
     void forceOff(TankProcedureInstance& p, RelayFn relayFn);
     void relaySet(TankProcedureInstance& p, const TankActuatorSpec& spec, bool on, RelayFn relayFn);
+    /** waiting: estado de espera. Si no, estado al llegar al nivel. */
+    void applyPhase(TankProcedureInstance& p, const TankActuatorSpec& spec, bool waiting, RelayFn relayFn);
     void notifyFinished(TankProcedureInstance& p, const char* status, const char* reason);
     void startRunning(TankProcedureInstance& p, const SystemState& state, RelayFn relayFn);
     void tickOne(TankProcedureInstance& p, const SystemState& state, RelayFn relayFn);

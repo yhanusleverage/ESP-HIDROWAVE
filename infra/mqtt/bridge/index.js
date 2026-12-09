@@ -22,6 +22,9 @@
  *   hidrowave/+/rule_executed   → INSERT relay_commands (DE local espejo)
  *   hidrowave/+/procedure_finished → INSERT procedure_events (Complete/Aborted)
  *   hidrowave/+/relay/state     → PATCH relay_master / relay_slaves
+ *
+ * Publish (downlink):
+ *   hidrowave/{id}/pump_quantity  → snapshot retained total_ml (paridad HMI Quantity ↔ web)
  */
 import 'dotenv/config';
 import mqtt from 'mqtt';
@@ -1213,6 +1216,89 @@ async function patchPhOperation(row) {
   return true;
 }
 
+/** Debounce por device: Realtime web reset + dose casi al mismo tiempo → 1 publish. */
+const pumpQuantityPublishTimers = new Map();
+const PUMP_QTY_PUBLISH_DEBOUNCE_MS = parseInt(
+  process.env.PUMP_QTY_PUBLISH_DEBOUNCE_MS || '250',
+  10
+);
+
+/**
+ * Snapshot retained para el Master/HMI.
+ * Contrato:
+ *   { "v":1, "device_id":"ESP32_HIDRO_…", "pumps":[{"relay":0,"totalMl":12.5,"role":"ec"}, …] }
+ * relay = índice 0..7 (igual que pump_quantity.relay_index / web).
+ */
+async function publishPumpQuantitySnapshot(deviceId) {
+  if (!DEVICE_ID_RE.test(String(deviceId || ''))) return { ok: false, error: 'bad device' };
+
+  const { data, error } = await supabase
+    .from('pump_quantity')
+    .select('relay_index, total_ml, role')
+    .eq('device_id', deviceId)
+    .order('relay_index', { ascending: true });
+
+  if (error) {
+    console.error(`[bridge] pump_quantity read ${deviceId}:`, error.message);
+    return { ok: false, error: error.message };
+  }
+
+  const pumps = (data || []).map((row) => ({
+    relay: Number(row.relay_index),
+    totalMl: Number(row.total_ml) || 0,
+    role: typeof row.role === 'string' ? row.role : 'other',
+  }));
+
+  const body = { v: 1, device_id: deviceId, pumps };
+  const topic = `hidrowave/${deviceId}/pump_quantity`;
+  const published = await publishMqttJson(client, topic, body, { retain: true });
+  if (published.ok) {
+    console.log(
+      `[bridge] pump_quantity publish ${deviceId} pumps=${pumps.length} ` +
+        pumps.map((p) => `r${p.relay}=${p.totalMl}`).join(' ')
+    );
+  } else {
+    console.error(
+      `[bridge] pump_quantity publish ${deviceId}:`,
+      published.error || published.skipped
+    );
+  }
+  return published;
+}
+
+function schedulePublishPumpQuantity(deviceId) {
+  if (!DEVICE_ID_RE.test(String(deviceId || ''))) return;
+  const prev = pumpQuantityPublishTimers.get(deviceId);
+  if (prev) clearTimeout(prev);
+  const t = setTimeout(() => {
+    pumpQuantityPublishTimers.delete(deviceId);
+    publishPumpQuantitySnapshot(deviceId).catch((e) => {
+      console.error(`[bridge] pump_quantity publish error ${deviceId}:`, e.message);
+    });
+  }, PUMP_QTY_PUBLISH_DEBOUNCE_MS);
+  pumpQuantityPublishTimers.set(deviceId, t);
+}
+
+function startPumpQuantityRealtime() {
+  const channel = supabase
+    .channel('bridge-pump-quantity')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'pump_quantity' },
+      (payload) => {
+        const row = payload.new || payload.old || {};
+        const deviceId = row.device_id;
+        if (!deviceId) return;
+        // Cubre reset desde la web (RPC) y cualquier UPDATE/INSERT externo
+        schedulePublishPumpQuantity(deviceId);
+      }
+    )
+    .subscribe((status) => {
+      console.log(`[bridge] realtime pump_quantity ${status}`);
+    });
+  return channel;
+}
+
 async function incrementPumpQuantity({ deviceId, relayIndex, ml, sequenceId, role }) {
   const dosageMl = Number(ml);
   if (!Number.isFinite(dosageMl) || dosageMl <= 0) return true;
@@ -1236,6 +1322,8 @@ async function incrementPumpQuantity({ deviceId, relayIndex, ml, sequenceId, rol
   console.log(
     `[bridge] pump_quantity +${dosageMl}ml ${deviceId} r${relayIndex} seq=${sequenceId}`
   );
+  // Downlink para paridad HMI (Master aún no escucha → Paso 2)
+  schedulePublishPumpQuantity(deviceId);
   return true;
 }
 
@@ -3459,6 +3547,9 @@ client.on('connect', () => {
     );
   });
 });
+
+// Web reset / UPDATE pump_quantity → republish retained (paridad HMI)
+startPumpQuantityRealtime();
 
 async function publishRelayCatalogs() {
   for (const deviceId of catalogDevices) {

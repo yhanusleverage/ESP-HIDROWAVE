@@ -13,6 +13,29 @@
 | `hidrowave/+/ec_metric` | 0 | INSERT `ec_controller_metrics` |
 | `hidrowave/+/ph_metric` | 0 | INSERT `ph_controller_metrics` |
 
+### Downlink (bridge → device)
+
+| Tópico | QoS | Retain | Ação |
+|--------|-----|--------|------|
+| `hidrowave/{id}/pump_quantity` | 1 | sí | Snapshot `total_ml` por bomba (tras `dose`/`ph_dose` o reset web). Master/HMI aún en pasos 2–3. |
+
+Payload ejemplo:
+
+```json
+{
+  "v": 1,
+  "device_id": "ESP32_HIDRO_1A575C",
+  "pumps": [
+    { "relay": 0, "totalMl": 12.5, "role": "ec" },
+    { "relay": 2, "totalMl": 3.1, "role": "ph_up" }
+  ]
+}
+```
+
+`relay` = índice 0..7 (igual que `pump_quantity.relay_index` / web; HMI usa 0..5 = bombas R1..R6). ACL Mosquitto:
+- bridge: **write** `hidrowave/+/pump_quantity`
+- master ESP (`mqtt_ESP32_…`): **read** `hidrowave/{device_id}/pump_quantity` (añadir en el bloque del device si aún no está)
+
 `system_health_metrics` é **VIEW read-only** sobre `device_status`.
 
 ## Deploy rápido (Lightsail)

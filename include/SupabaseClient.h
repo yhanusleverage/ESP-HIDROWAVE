@@ -90,6 +90,9 @@ struct ECConfig {
     bool dilution_auto_enabled;
     int dilution_drain_relay;
     int dilution_fill_relay;
+    int dilution_drain_mates[3];
+    int dilution_fill_mates[3];
+    bool dilution_mates_set;
     String dilution_drain_slave_mac;
     String dilution_fill_slave_mac;
     double dilution_max_volume_l;

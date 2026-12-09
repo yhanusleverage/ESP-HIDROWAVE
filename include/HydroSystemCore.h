@@ -446,12 +446,22 @@ private:
     static bool hmiApplyRuleDeleteStatic(const char* ruleId);
     static bool hmiApplyRuleCreateStatic(const char* name, const char* mac, int relay,
                                          const char* until, int relay2, const char* until2,
-                                         const char* id);
+                                         const char* id, const int* extra, uint8_t extraN,
+                                         const int* extra2, uint8_t extra2N,
+                                         bool whileOn, bool arriveOn,
+                                         const uint8_t* extraWhile, const uint8_t* extraArrive,
+                                         bool whileOn2, bool arriveOn2,
+                                         const uint8_t* extraWhile2, const uint8_t* extraArrive2);
     static bool hmiApplyRelayRenameStatic(const char* mac, int relay, const char* name);
     bool applyHmiRuleSet(const char* ruleId, bool enabled);
     bool applyHmiRuleDelete(const char* ruleId);
     bool applyHmiRuleCreate(const char* name, const char* mac, int relay, const char* until,
-                            int relay2, const char* until2, const char* id);
+                            int relay2, const char* until2, const char* id,
+                            const int* extra, uint8_t extraN, const int* extra2, uint8_t extra2N,
+                            bool whileOn, bool arriveOn,
+                            const uint8_t* extraWhile, const uint8_t* extraArrive,
+                            bool whileOn2, bool arriveOn2,
+                            const uint8_t* extraWhile2, const uint8_t* extraArrive2);
     bool applyHmiRelayRename(const char* mac, int relay, const char* name);
     static HydroSystemCore* hmiBridgeInstance;
 #endif

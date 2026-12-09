@@ -73,6 +73,9 @@ struct EcConfigSnapshot {
     bool dilution_auto_enabled = false;
     int dilution_drain_relay = -1;
     int dilution_fill_relay = -1;
+    int dilution_drain_mates[3] = {-1, -1, -1};
+    int dilution_fill_mates[3] = {-1, -1, -1};
+    bool dilution_mates_set = false;
     String dilution_drain_slave_mac;
     String dilution_fill_slave_mac;
     double dilution_max_volume_l = -1;
@@ -102,6 +105,13 @@ void rememberEcConfigSnapshot(const ECConfig& config) {
     g_lastAppliedEcConfig.dilution_auto_enabled = config.dilution_auto_enabled;
     g_lastAppliedEcConfig.dilution_drain_relay = config.dilution_drain_relay;
     g_lastAppliedEcConfig.dilution_fill_relay = config.dilution_fill_relay;
+    g_lastAppliedEcConfig.dilution_mates_set = config.dilution_mates_set;
+    if (config.dilution_mates_set) {
+        for (int i = 0; i < 3; ++i) {
+            g_lastAppliedEcConfig.dilution_drain_mates[i] = config.dilution_drain_mates[i];
+            g_lastAppliedEcConfig.dilution_fill_mates[i] = config.dilution_fill_mates[i];
+        }
+    }
     g_lastAppliedEcConfig.dilution_drain_slave_mac = config.dilution_drain_slave_mac;
     g_lastAppliedEcConfig.dilution_fill_slave_mac = config.dilution_fill_slave_mac;
     g_lastAppliedEcConfig.dilution_max_volume_l = config.dilution_max_volume_l;
@@ -132,6 +142,13 @@ bool ecConfigUnchanged(const ECConfig& config) {
            g_lastAppliedEcConfig.dilution_auto_enabled == config.dilution_auto_enabled &&
            g_lastAppliedEcConfig.dilution_drain_relay == config.dilution_drain_relay &&
            g_lastAppliedEcConfig.dilution_fill_relay == config.dilution_fill_relay &&
+           (!config.dilution_mates_set ||
+            (g_lastAppliedEcConfig.dilution_drain_mates[0] == config.dilution_drain_mates[0] &&
+             g_lastAppliedEcConfig.dilution_drain_mates[1] == config.dilution_drain_mates[1] &&
+             g_lastAppliedEcConfig.dilution_drain_mates[2] == config.dilution_drain_mates[2] &&
+             g_lastAppliedEcConfig.dilution_fill_mates[0] == config.dilution_fill_mates[0] &&
+             g_lastAppliedEcConfig.dilution_fill_mates[1] == config.dilution_fill_mates[1] &&
+             g_lastAppliedEcConfig.dilution_fill_mates[2] == config.dilution_fill_mates[2])) &&
            g_lastAppliedEcConfig.dilution_drain_slave_mac == config.dilution_drain_slave_mac &&
            g_lastAppliedEcConfig.dilution_fill_slave_mac == config.dilution_fill_slave_mac &&
            g_lastAppliedEcConfig.dilution_max_volume_l == config.dilution_max_volume_l &&
@@ -176,9 +193,17 @@ bool HydroSystemCore::hmiApplyRuleDeleteStatic(const char* ruleId) {
 
 bool HydroSystemCore::hmiApplyRuleCreateStatic(const char* name, const char* mac, int relay,
                                               const char* until, int relay2, const char* until2,
-                                              const char* id) {
+                                              const char* id, const int* extra, uint8_t extraN,
+                                              const int* extra2, uint8_t extra2N,
+                                              bool whileOn, bool arriveOn,
+                                              const uint8_t* extraWhile, const uint8_t* extraArrive,
+                                              bool whileOn2, bool arriveOn2,
+                                              const uint8_t* extraWhile2, const uint8_t* extraArrive2) {
     return hmiBridgeInstance
-               ? hmiBridgeInstance->applyHmiRuleCreate(name, mac, relay, until, relay2, until2, id)
+               ? hmiBridgeInstance->applyHmiRuleCreate(name, mac, relay, until, relay2, until2, id,
+                                                       extra, extraN, extra2, extra2N,
+                                                       whileOn, arriveOn, extraWhile, extraArrive,
+                                                       whileOn2, arriveOn2, extraWhile2, extraArrive2)
                : false;
 }
 
@@ -317,7 +342,12 @@ bool HydroSystemCore::applyHmiRuleDelete(const char* ruleId) {
 
 bool HydroSystemCore::applyHmiRuleCreate(const char* name, const char* mac, int relay,
                                         const char* until, int relay2, const char* until2,
-                                        const char* keepId) {
+                                        const char* keepId, const int* extra, uint8_t extraN,
+                                        const int* extra2, uint8_t extra2N,
+                                        bool whileOn, bool arriveOn,
+                                        const uint8_t* extraWhile, const uint8_t* extraArrive,
+                                        bool whileOn2, bool arriveOn2,
+                                        const uint8_t* extraWhile2, const uint8_t* extraArrive2) {
     auto levelOk = [](const char* u) {
         return u && (strcmp(u, "vazio") == 0 || strcmp(u, "baixo") == 0 || strcmp(u, "medio") == 0 ||
                      strcmp(u, "medio_alto") == 0 || strcmp(u, "alto") == 0);
@@ -378,7 +408,11 @@ bool HydroSystemCore::applyHmiRuleCreate(const char* name, const char* mac, int 
         kind = "full_recharge";
     }
 
-    static StaticJsonDocument<2560> doc;
+    DynamicJsonDocument doc(3072);
+    if (doc.capacity() == 0) {
+        Serial.printf("[REGLA] create fallo %s\n", clean);
+        return false;
+    }
     doc.clear();
     doc["v"] = 1;
     doc["op"] = "create";
@@ -400,8 +434,44 @@ bool HydroSystemCore::applyHmiRuleCreate(const char* name, const char* mac, int 
     JsonArray instr = script.createNestedArray("instructions");
     JsonArray actions = ruleJson.createNestedArray("actions");
 
-    auto addStep = [&](int r, const char* u) {
-        const char* relayLabel = RelayNameCatalog::nameFor(mac, r);
+    auto emitRelay = [&](JsonObject o, int r, const char* actionName) {
+        o["type"] = "relay_action";
+        o["action"] = actionName;
+        o["relay_number"] = r;
+        o["target"] = "slave";
+        o["slave_mac"] = mac;
+    };
+    JsonObject fsm = ruleJson.createNestedObject("fsm");
+    fsm["hold_chemical"] = true;
+    auto addStep = [&](const char* fsmKey, int r, const char* u, bool waitOn, bool doneOn,
+                       const int* mates, const uint8_t* mateWait, const uint8_t* mateDone,
+                       uint8_t mateN) {
+        int rs[4];
+        bool waits[4];
+        bool dones[4];
+        int n = 0;
+        auto push = [&](int rr, bool w, bool d) {
+            if (rr < 0 || rr > 7 || n >= 4) {
+                return;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (rs[i] == rr) {
+                    return;
+                }
+            }
+            rs[n] = rr;
+            waits[n] = w;
+            dones[n] = d;
+            n++;
+        };
+        push(r, waitOn, doneOn);
+        if (mates) {
+            for (uint8_t i = 0; i < mateN && i < 3; ++i) {
+                const bool w = mateWait ? mateWait[i] != 0 : true;
+                const bool d = mateDone ? mateDone[i] != 0 : false;
+                push(mates[i], w, d);
+            }
+        }
         JsonObject wh = instr.createNestedObject();
         wh["type"] = "while";
         JsonObject cond = wh.createNestedObject("condition");
@@ -409,33 +479,43 @@ bool HydroSystemCore::applyHmiRuleCreate(const char* name, const char* mac, int 
         cond["operator"] = "!=";
         cond["value"] = u;
         JsonArray body = wh.createNestedArray("body");
-        JsonObject step = body.createNestedObject();
-        step["type"] = "relay_action";
-        step["action"] = "on";
-        step["relay_number"] = r;
-        step["target"] = "slave";
-        step["slave_mac"] = mac;
-        if (relayLabel && relayLabel[0]) {
-            step["label"] = relayLabel;
+        for (int i = 0; i < n; ++i) {
+            emitRelay(body.createNestedObject(), rs[i], waits[i] ? "on" : "off");
         }
-        JsonObject off = instr.createNestedObject();
-        off["type"] = "relay_action";
-        off["action"] = "off";
-        off["relay_number"] = r;
-        off["target"] = "slave";
-        off["slave_mac"] = mac;
-        if (relayLabel && relayLabel[0]) {
-            off["label"] = relayLabel;
+        for (int i = 0; i < n; ++i) {
+            emitRelay(instr.createNestedObject(), rs[i], dones[i] ? "on" : "off");
         }
-        JsonObject action = actions.createNestedObject();
-        action["type"] = "relay_on";
-        action["target_relay"] = r;
-        action["target_device_id"] = mac;
-        action["duration_ms"] = 0;
+        for (int i = 0; i < n; ++i) {
+            JsonObject action = actions.createNestedObject();
+            action["type"] = waits[i] ? "relay_on" : "relay_off";
+            action["target_relay"] = rs[i];
+            action["target_device_id"] = mac;
+            action["duration_ms"] = 0;
+        }
+        JsonObject phase = fsm.createNestedObject(fsmKey);
+        phase["relay"] = rs[0];
+        phase["relay_number"] = rs[0];
+        phase["while_on"] = waits[0];
+        phase["arrive_on"] = dones[0];
+        phase["until"] = u;
+        phase["timeout_s"] = 1800;
+        phase["target"] = "slave";
+        phase["slave_mac"] = mac;
+        if (n > 1) {
+            JsonArray mateArr = phase.createNestedArray("mates");
+            for (int i = 1; i < n; ++i) {
+                JsonObject mate = mateArr.createNestedObject();
+                mate["relay"] = rs[i];
+                mate["while_on"] = waits[i];
+                mate["arrive_on"] = dones[i];
+            }
+        }
     };
-    addStep(relay, until);
+    const char* key1 = fill ? "fill" : "drain";
+    addStep(key1, relay, until, whileOn, arriveOn, extra, extraWhile, extraArrive, extraN);
     if (second) {
-        addStep(relay2, until2);
+        const char* key2 = (strcmp(key1, "drain") == 0) ? "fill" : "drain";
+        addStep(key2, relay2, until2, whileOn2, arriveOn2, extra2, extraWhile2, extraArrive2, extra2N);
     }
 
     if (doc.overflowed() || !decisionEngine.upsertRuleFromJson(doc.as<JsonObject>(), true)) {
@@ -451,7 +531,8 @@ bool HydroSystemCore::applyHmiRuleCreate(const char* name, const char* mac, int 
         Serial.printf("[REGLA] create local ok, MQTT fail %s\n", id);
     }
 #endif
-    Serial.printf("[REGLA] create %s %s R%d hasta %s\n", id, clean, relay + 1, until);
+    Serial.printf("[REGLA] create %s %s R%d +%u hasta %s\n", id, clean, relay + 1,
+                  static_cast<unsigned>(extraN), until);
     return true;
 }
 
@@ -4705,6 +4786,25 @@ void HydroSystemCore::publishSlaveRelayStateMqtt(const uint8_t* slaveMac, int fa
 }
 #endif
 
+static void readDilutionMates(JsonObject o, const char* key, int* dst) {
+    for (int i = 0; i < 3; ++i) {
+        dst[i] = -1;
+    }
+    if (!o.containsKey(key) || !o[key].is<JsonArray>()) {
+        return;
+    }
+    int n = 0;
+    for (JsonVariant v : o[key].as<JsonArray>()) {
+        if (n >= 3) {
+            break;
+        }
+        const int r = v.as<int>();
+        if (r >= 0 && r <= 7) {
+            dst[n++] = r;
+        }
+    }
+}
+
 bool HydroSystemCore::parseMqttEcConfigJson(const char* json, size_t len, ECConfig& config) {
     config = ECConfig();
     config.isValid = false;
@@ -4744,6 +4844,12 @@ bool HydroSystemCore::parseMqttEcConfigJson(const char* json, size_t len, ECConf
     }
     config.dilution_drain_relay = o["dilution_drain_relay"] | -1;
     config.dilution_fill_relay = o["dilution_fill_relay"] | -1;
+    config.dilution_mates_set =
+        o.containsKey("dilution_drain_mates") || o.containsKey("dilution_fill_mates");
+    if (config.dilution_mates_set) {
+        readDilutionMates(o, "dilution_drain_mates", config.dilution_drain_mates);
+        readDilutionMates(o, "dilution_fill_mates", config.dilution_fill_mates);
+    }
     if (o.containsKey("dilution_drain_slave_mac") && !o["dilution_drain_slave_mac"].isNull()) {
         config.dilution_drain_slave_mac = o["dilution_drain_slave_mac"].as<String>();
     }
@@ -4790,8 +4896,8 @@ bool HydroSystemCore::parseMqttPhConfigJson(const char* json, size_t len, PHConf
     }
     config.ph_setpoint = o["ph_setpoint"] | 6.0;
     config.ph_tolerance = o["ph_tolerance"] | 0.2;
-    config.flow_rate_ph_up = o["flow_rate_ph_up"] | 1.0;
-    config.flow_rate_ph_down = o["flow_rate_ph_down"] | 1.0;
+    config.flow_rate_ph_up = o["flow_rate_ph_up"] | 0.0;
+    config.flow_rate_ph_down = o["flow_rate_ph_down"] | 0.0;
     config.volume = o["volume"] | 100.0;
     config.ml_per_ph_unit = o["ml_per_ph_unit"] | 2.0;
     config.ml_per_ph_unit_acid = o["ml_per_ph_unit_acid"] | config.ml_per_ph_unit;
@@ -4857,6 +4963,9 @@ bool HydroSystemCore::applyECConfig(const ECConfig& config, const char* via) {
         config.dilution_drain_relay,
         config.dilution_fill_slave_mac,
         config.dilution_fill_relay);
+    if (config.dilution_mates_set) {
+        hydroControl.setDilutionMates(config.dilution_drain_mates, config.dilution_fill_mates);
+    }
     hydroControl.setDilutionMaxVolumeL((float)config.dilution_max_volume_l);
     hydroControl.setFlowmeterPulsesPerLiter((float)config.flowmeter_pulses_per_liter);
     hydroControl.setDilutionFillFlowLps((float)config.dilution_fill_flow_lps);
@@ -5038,6 +5147,16 @@ void HydroSystemCore::handleMqttIncoming(const char* topic, const char* payload,
         if (!applyCirculationConfigMqtt(payload, length)) {
             Serial.println("[MQTT] circ/config JSON inválido ou apply falhou");
         }
+        return;
+    }
+    if (strstr(topic, "/pump_quantity") != nullptr) {
+        noteMqttRetainMessage();
+#if ENABLE_HMI_UART
+        if (HmiUartBridge* bridge = HmiUartBridge::activeInstance()) {
+            bridge->publishPumpQty(payload, length);
+        }
+#endif
+        Serial.println("[MQTT] pump_quantity → HMI");
         return;
     }
     if (strstr(topic, "/procedure/cmd") != nullptr) {
