@@ -464,6 +464,20 @@ bool HmiUartBridge::isSlaveRelayAutomationLocked(const char* macStr, int relay,
     return false;
 }
 
+void HmiUartBridge::publishEffectiveAutoSwitch() {
+    if (!ctx_.mqtt || !ctx_.hydro) {
+        return;
+    }
+    HydroControl& hydro = *ctx_.hydro;
+    const bool armed = hydro.isDosingArmed();
+    const bool effEc = armed && hydro.isAutoECEnabled();
+    const bool effPh = armed && hydro.isAutoPHEnabled();
+    ctx_.mqtt->publishAutoSwitch(true, effEc, true, effPh);
+    Serial.printf("[HMI ARM] cloud auto_enabled ec=%d ph=%d (armed=%d pref ec=%d ph=%d)\n",
+                  effEc ? 1 : 0, effPh ? 1 : 0, armed ? 1 : 0,
+                  hydro.isAutoECEnabled() ? 1 : 0, hydro.isAutoPHEnabled() ? 1 : 0);
+}
+
 void HmiUartBridge::publishTelemetryNow() {
     if (!ctx_.hydro) {
         return;
@@ -861,6 +875,11 @@ bool HmiUartBridge::handleLoopControl(JsonDocument& doc) {
     if (doc.containsKey("pulseMl") || doc.containsKey("pulseGapSec")) {
         hydro.setEcPulseDosing(doc["pulseMl"] | 2.0f, doc["pulseGapSec"] | 2.0f);
     }
+    /* Candado antes de prefs/cloud — ON efectivo = armed && interruptor. */
+    const bool pushedArmed = doc.containsKey("dosingArmed");
+    if (pushedArmed) {
+        hydro.setDosingArmed(doc["dosingArmed"] | false);
+    }
     if (doc.containsKey("autoEcIntervalSec")) {
         hydro.setAutoECInterval((int)(doc["autoEcIntervalSec"] | 30), false);
         ecPersist = true;
@@ -877,9 +896,8 @@ bool HmiUartBridge::handleLoopControl(JsonDocument& doc) {
     if (pushedPh) {
         hydro.setAutoPHEnabled(doc["autoPh"] | false, true);
     }
-    if ((pushedEc || pushedPh) && ctx_.mqtt) {
-        ctx_.mqtt->publishAutoSwitch(
-            pushedEc, hydro.isAutoECEnabled(), pushedPh, hydro.isAutoPHEnabled());
+    if (pushedArmed || pushedEc || pushedPh) {
+        publishEffectiveAutoSwitch();
     }
     if (doc.containsKey("maxStepEc")) {
         hydro.setMaxStepEcFraction(doc["maxStepEc"] | 0.5f);
@@ -1003,9 +1021,6 @@ bool HmiUartBridge::handleLoopControl(JsonDocument& doc) {
             ignoredLen += static_cast<size_t>(wrote);
         }
     };
-    if (doc.containsKey("dosingArmed")) {
-        hydro.setDosingArmed(doc["dosingArmed"] | false);
-    }
     if (doc.containsKey("dosingDelaySec") || doc.containsKey("dosingMode")) {
         appendIgnored(" delay/mode=ignorado");
     }
@@ -1026,13 +1041,21 @@ bool HmiUartBridge::handleLoopControl(JsonDocument& doc) {
         snprintf(phBand, sizeof(phBand), "-");
     }
 
+    const bool armedNow = hydro.isDosingArmed();
+    const bool prefEc = hydro.isAutoECEnabled();
+    const bool prefPh = hydro.isAutoPHEnabled();
+    const bool effEc = armedNow && prefEc;
+    const bool effPh = armedNow && prefPh;
+
     Serial.printf(
-        "[HMI LOOP] armed=%d autoEc=%d iv=%d autoPh=%d iv=%d vol=%.0f pulse=%.1f/%.1fs "
+        "[HMI LOOP] armed=%d autoEc=%d(eff=%d) iv=%d autoPh=%d(eff=%d) iv=%d vol=%.0f pulse=%.1f/%.1fs "
         "maxStepEc=%.2f maxStepPh=%.2f ecBand=%s phBand=%s%s\n",
-        hydro.isDosingArmed() ? 1 : 0,
-        hydro.isAutoECEnabled() ? 1 : 0,
+        armedNow ? 1 : 0,
+        prefEc ? 1 : 0,
+        effEc ? 1 : 0,
         hydro.getAutoECInterval(),
-        hydro.isAutoPHEnabled() ? 1 : 0,
+        prefPh ? 1 : 0,
+        effPh ? 1 : 0,
         hydro.getAutoPHInterval(),
         hydro.getECController().getVolume(),
         hydro.getEcPulseMl(),
@@ -1061,10 +1084,11 @@ bool HmiUartBridge::handleLoopControl(JsonDocument& doc) {
         loop.phTolerance = hydro.getPHTolerance();
         loop.relayPhUp = hydro.getRelayPhUp();
         loop.relayPhDown = hydro.getRelayPhDown();
-        loop.hasAutoEc = pushedEc;
-        loop.autoEc = hydro.isAutoECEnabled();
-        loop.hasAutoPh = pushedPh;
-        loop.autoPh = hydro.isAutoPHEnabled();
+        /* Cloud: solo ON efectivo. Prefs siguen en NVS/HMI aunque candado esté abajo. */
+        loop.hasAutoEc = pushedArmed || pushedEc;
+        loop.autoEc = effEc;
+        loop.hasAutoPh = pushedArmed || pushedPh;
+        loop.autoPh = effPh;
         loop.hasDilution = true;
         loop.dilutionAuto = hydro.isDilutionAutoEnabled();
         loop.dilutionDrainRelay = hydro.getDilutionDrainRelay();
@@ -2035,6 +2059,7 @@ bool HmiUartBridge::handleCommand(JsonDocument& doc) {
             ok = false;
         } else {
             ctx_.hydro->emergencyStopMesh();
+            publishEffectiveAutoSwitch();
             ok = true;
             publishTelemetryNow();
         }

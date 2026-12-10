@@ -520,7 +520,7 @@ function validateEcOperation(deviceId, payload) {
   const remaining = Number(payload.ec_operation_remaining_sec);
   const nextCheck = Number(payload.ec_next_check_in_sec);
   const cycleRaw = payload.ec_operation_cycle_remaining_sec;
-  const cycleRemaining =
+  let cycleRemaining =
     cycleRaw == null || cycleRaw === '' ? 0 : Number(cycleRaw);
   if (!Number.isFinite(remaining) || remaining < 0) {
     return { ok: false, reason: 'ec_operation_remaining_sec must be >= 0' };
@@ -530,6 +530,15 @@ function validateEcOperation(deviceId, payload) {
   }
   if (!Number.isFinite(cycleRemaining) || cycleRemaining < 0) {
     return { ok: false, reason: 'ec_operation_cycle_remaining_sec must be >= 0' };
+  }
+  // Solo dose/recirc llevan ETA de ciclo; idle/check_pending/dilution → 0 (anti-huérfano).
+  if (
+    state === 'idle' ||
+    state === 'ec_check_pending' ||
+    state === 'diluting_draining' ||
+    state === 'diluting_filling'
+  ) {
+    cycleRemaining = 0;
   }
 
   return {
@@ -748,7 +757,7 @@ function validatePhOperation(deviceId, payload) {
   const remaining = Number(payload.ph_operation_remaining_sec);
   const nextCheck = Number(payload.ph_next_check_in_sec);
   const cycleRaw = payload.ph_operation_cycle_remaining_sec;
-  const cycleRemaining =
+  let cycleRemaining =
     cycleRaw == null || cycleRaw === '' ? 0 : Number(cycleRaw);
   if (!Number.isFinite(remaining) || remaining < 0) {
     return { ok: false, reason: 'ph_operation_remaining_sec must be >= 0' };
@@ -758,6 +767,10 @@ function validatePhOperation(deviceId, payload) {
   }
   if (!Number.isFinite(cycleRemaining) || cycleRemaining < 0) {
     return { ok: false, reason: 'ph_operation_cycle_remaining_sec must be >= 0' };
+  }
+  // Solo dose/recirc llevan ETA de ciclo; idle/check_pending → 0 (anti-huérfano).
+  if (state === 'idle' || state === 'ph_check_pending') {
+    cycleRemaining = 0;
   }
 
   return {

@@ -93,6 +93,11 @@ private:
     void sendSysInfo();
     void sendSlavesList();
     void publishTelemetryNow();
+    /**
+     * Cloud/web: auto_enabled efectivo = dosingArmed && preferencia.
+     * No borra interruptores locales; solo alinea ec/ph_config_view.
+     */
+    void publishEffectiveAutoSwitch();
     /** SoftAP / sin HydroControl: heartbeat vacío para mantener MasterLink. */
     void publishConfigHeartbeat();
 
