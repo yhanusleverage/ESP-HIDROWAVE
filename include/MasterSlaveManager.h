@@ -539,6 +539,8 @@ public:
                          int cycleOffDuration = 0, const String& commandMode = "",
                          uint8_t relayMask = 0);
     void removeFromRetryQueue(uint32_t commandId, bool currentState = false, bool notifySupabase = true);
+    /** Quita de la cola un relé que todavía no se transmitió. No toca un ACK en vuelo. */
+    void dropUnsentRelayCommand(const uint8_t* mac, int relayNumber);
     
     /**
      * @brief Obtém instância estática do MasterSlaveManager (PÚBLICO para ESPNowController)

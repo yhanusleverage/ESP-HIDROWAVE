@@ -1,5 +1,6 @@
 #include "HydroControl.h"
 #include "EspNowChannelPolicy.h"
+#include "ESPNowController.h"
 #include "PreferencesManager.h"  // ✅ Para persistência em NVS
 #include "StatePersistenceManager.h"
 #include "SensorSanitize.h"
@@ -9,6 +10,7 @@
 #include <cstring>
 
 static void parseDilutionMateCsv(const String& csv, int* dst);
+static bool parseDilutionMac(const String& mac, uint8_t out[6]);
 
 HydroControl::HydroControl()
     : pcf1(0x20)  // Primeiro PCF8574
@@ -202,6 +204,21 @@ HydroControl::HydroControl()
     ecDilutionCallbackUserData = nullptr;
     dilutionSlaveRelayCallback = nullptr;
     dilutionSlaveRelayCallbackUserData = nullptr;
+    dilutionLinkQuery = nullptr;
+    dilutionLinkQueryUserData = nullptr;
+    dilutionOnMaskQuery = nullptr;
+    dilutionOnMaskQueryUserData = nullptr;
+    dilutionCancelUnsent = nullptr;
+    dilutionCancelUnsentUserData = nullptr;
+    dilutionReleaseDrain = 0;
+    dilutionReleaseFill = 0;
+    dilutionStraySweepPending = false;
+    dilutionReleaseAttemptMs = 0;
+    dilutionLinkLostSinceMs = 0;
+    dilutionLinkLogMs = 0;
+    dilutionLastAckRelay = -1;
+    dilutionLastAckOn = false;
+    dilutionLastAckMs = 0;
     dilutionPendingCommandId = 0;
     dilutionAckResult = 0;
     dilutionPendingRelay = -1;
@@ -1201,16 +1218,31 @@ void HydroControl::checkAutoEC() {
     }
 #endif
 
-    if ((autoECEnabled &&
-        ecDilutionController.needsDilution(ecSetpoint, ecForControl, ecTolerance)) ||
-        consumoEc24hDilutePending) {
-        consumoEc24hDilutePending = false;
+    const bool consumoArmed = consumoEc24hDilutePending;
+    const bool overshoot =
+        ecDilutionController.needsDilution(ecSetpoint, ecForControl, ecTolerance);
+    if (!dilutionAutoEnabled && (overshoot || consumoArmed)) {
+        Serial.println("[DILUTION] auto apagado — el overshoot espera");
+    }
+    if ((autoECEnabled && dilutionAutoEnabled && overshoot) ||
+        (consumoArmed && dilutionAutoEnabled)) {
         float volumeL = ecDilutionController.calculateDrainVolumeLiters(
             ecSetpoint, ecForControl, ecController.getVolume());
         if (volumeL >= 0.1f) {
             if (volumeL > dilutionMaxVolumeL) {
                 volumeL = dilutionMaxVolumeL;
             }
+            if (dilutionRadioBlocked()) {
+                consumoEc24hDilutePending = consumoArmed;
+                lastECCheck = currentMillis - checkInterval + 2000UL;
+                static unsigned long lastRadioLog = 0;
+                if (currentMillis - lastRadioLog >= 5000UL) {
+                    lastRadioLog = currentMillis;
+                    Serial.println("[DILUTION] radio en provisioning — el ciclo espera");
+                }
+                return;
+            }
+            consumoEc24hDilutePending = false;
             Serial.printf("\n🤖 [AUTO DILUTION] overshoot → %.2f L (dreno+reposição)\n", volumeL);
             startEcDilution(volumeL, "auto");
         }
@@ -2134,13 +2166,13 @@ void HydroControl::loadECControllerConfig() {
     float maxVol = DILUTION_MAX_VOLUME_L_DEFAULT;
     float fillLps = DILUTION_FILL_FLOW_LPS;
     float ppl = FLOWMETER_PULSES_PER_LITER;
-    PreferencesManager::loadConfigInt("dil_auto", dilAuto);
+    const bool dilAutoSaved = PreferencesManager::loadConfigInt("dil_auto", dilAuto);
     PreferencesManager::loadConfigInt("dil_drainRelay", drainRelay);
     PreferencesManager::loadConfigInt("dil_fillRelay", fillRelay);
     PreferencesManager::loadConfigFloat("dil_maxVol", maxVol);
     PreferencesManager::loadConfigFloat("dil_fillLps", fillLps);
     PreferencesManager::loadConfigFloat("dil_ppl", ppl);
-    dilutionAutoEnabled = dilAuto != 0;
+    dilutionAutoEnabled = dilAutoSaved ? (dilAuto != 0) : autoECEnabled;
     if (drainRelay >= 0 && drainRelay < 8) dilutionDrainRelay = (int)drainRelay;
     if (fillRelay >= 0 && fillRelay < 8) dilutionFillRelay = (int)fillRelay;
     if (maxVol > 0.0f) dilutionMaxVolumeL = maxVol;
@@ -2162,7 +2194,17 @@ void HydroControl::loadECControllerConfig() {
     if (PreferencesManager::loadConfig("dil_fillX", fillX)) {
         parseDilutionMateCsv(fillX, dilutionFillExtra);
     }
-    dilutionAutoEnabled = dilutionAutoEnabled || autoECEnabled;
+    {
+        int32_t savedClaim = 0;
+        const uint8_t keep = (uint8_t)(dilutionSideMask(true) | dilutionSideMask(false));
+        if (PreferencesManager::loadConfigInt("dil_claim", savedClaim)) {
+            const uint8_t retired = (uint8_t)savedClaim & (uint8_t)~keep;
+            dilutionReleaseDrain = (uint8_t)(dilutionReleaseDrain | retired);
+            dilutionReleaseFill = (uint8_t)(dilutionReleaseFill | retired);
+        }
+        rememberDilutionClaim();
+        dilutionStraySweepPending = true;
+    }
     Serial.printf("   • dilution_auto:    %s\n", dilutionAutoEnabled ? "true" : "false");
     Serial.printf("   • dil_drain_relay:  %d\n", dilutionDrainRelay);
     Serial.printf("   • dil_fill_relay:   %d\n", dilutionFillRelay);
@@ -2587,7 +2629,6 @@ void HydroControl::setAutoECEnabled(bool enabled, bool saveToNVS) {
         autoECGracefulStopPending = false;
     }
     autoECEnabled = enabled;
-    dilutionAutoEnabled = enabled || dilutionAutoEnabled;
     if (saveToNVS) {
         saveECControllerConfig();
     }
@@ -4013,6 +4054,8 @@ void HydroControl::setDilutionAutoEnabled(bool enabled, bool saveToNVS) {
 }
 
 void HydroControl::setDilutionRelays(int drainRelay, int fillRelay) {
+    const uint8_t previousDrain = dilutionSideMask(true);
+    const uint8_t previousFill = dilutionSideMask(false);
     if (drainRelay >= 0 && drainRelay < 8) {
         dilutionDrainRelay = drainRelay;
         PreferencesManager::saveConfigInt("dil_drainRelay", drainRelay);
@@ -4021,6 +4064,7 @@ void HydroControl::setDilutionRelays(int drainRelay, int fillRelay) {
         dilutionFillRelay = fillRelay;
         PreferencesManager::saveConfigInt("dil_fillRelay", fillRelay);
     }
+    noteDilutionSetup(previousDrain, previousFill);
 }
 
 void HydroControl::setDilutionSlaveRelays(const String& drainMac, int drainRelay,
@@ -4039,6 +4083,8 @@ void HydroControl::setDilutionSlaveRelays(const String& drainMac, int drainRelay
 }
 
 void HydroControl::setDilutionMates(const int drainMates[3], const int fillMates[3]) {
+    const uint8_t previousDrain = dilutionSideMask(true);
+    const uint8_t previousFill = dilutionSideMask(false);
     for (int i = 0; i < 3; ++i) {
         const int d = drainMates ? drainMates[i] : -1;
         const int f = fillMates ? fillMates[i] : -1;
@@ -4050,9 +4096,246 @@ void HydroControl::setDilutionMates(const int drainMates[3], const int fillMates
     PreferencesManager::saveConfig("dil_drainX", String(buf));
     formatDilutionMateCsv(dilutionFillExtra, buf, sizeof(buf));
     PreferencesManager::saveConfig("dil_fillX", String(buf));
-    Serial.printf("[DILUTION] extras drain %d,%d,%d fill %d,%d,%d\n",
-                  dilutionDrainExtra[0], dilutionDrainExtra[1], dilutionDrainExtra[2],
-                  dilutionFillExtra[0], dilutionFillExtra[1], dilutionFillExtra[2]);
+    noteDilutionSetup(previousDrain, previousFill);
+}
+
+bool HydroControl::dilutionRadioBlocked() const {
+    if (EspNowChannelPolicy::isProvisioningStaSuspendActive()) {
+        return true;
+    }
+    return EspNowChannelPolicy::isProvisioningWindowActive() &&
+           !ESPNowController::hasWifiCredentialsAckLatched();
+}
+
+uint8_t HydroControl::dilutionSideMask(bool drainSide) const {
+    uint8_t mask = 0;
+    const int primary = drainSide ? dilutionDrainRelay : dilutionFillRelay;
+    const int* extras = drainSide ? dilutionDrainExtra : dilutionFillExtra;
+    if (primary >= 0 && primary <= 7) {
+        mask = (uint8_t)(1u << primary);
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (extras[i] >= 0 && extras[i] <= 7) {
+            mask = (uint8_t)(mask | (uint8_t)(1u << extras[i]));
+        }
+    }
+    return mask;
+}
+
+void HydroControl::rememberDilutionClaim() {
+    const uint8_t claim = (uint8_t)(dilutionSideMask(true) | dilutionSideMask(false) |
+                                    dilutionReleaseDrain | dilutionReleaseFill);
+    static uint8_t lastSaved = 0xFF;
+    if (claim == lastSaved) {
+        return;
+    }
+    lastSaved = claim;
+    PreferencesManager::saveConfigInt("dil_claim", claim);
+}
+
+static void appendMateList(const int* extras, char* buf, size_t n) {
+    buf[0] = '\0';
+    bool any = false;
+    for (int i = 0; i < 3; ++i) {
+        if (extras[i] < 0 || extras[i] > 7) {
+            continue;
+        }
+        char piece[8];
+        snprintf(piece, sizeof(piece), any ? ",%d" : "%d", extras[i]);
+        if (strlen(buf) + strlen(piece) + 1 >= n) {
+            break;
+        }
+        strcat(buf, piece);
+        any = true;
+    }
+    if (!any && n > 1) {
+        buf[0] = '-';
+        buf[1] = '\0';
+    }
+}
+
+void HydroControl::noteDilutionSetup(uint8_t previousDrain, uint8_t previousFill) {
+    const uint8_t drainNow = dilutionSideMask(true);
+    const uint8_t fillNow = dilutionSideMask(false);
+    const uint8_t keep = (uint8_t)(drainNow | fillNow);
+    dilutionReleaseDrain = (uint8_t)(dilutionReleaseDrain | (uint8_t)(previousDrain & (uint8_t)~keep));
+    dilutionReleaseFill = (uint8_t)(dilutionReleaseFill | (uint8_t)(previousFill & (uint8_t)~keep));
+    const uint8_t retired = (uint8_t)((previousDrain | previousFill) & (uint8_t)~keep);
+    if (retired != 0) {
+        const String& mac = dilutionDrainSlaveMac.length() > 0 ? dilutionDrainSlaveMac : dilutionFillSlaveMac;
+        for (int relay = 0; relay < 8; ++relay) {
+            if (retired & (uint8_t)(1u << relay)) {
+                Serial.printf("[DILUTION] suelto R%d mac=%s (salió del setup)\n",
+                              relay, mac.c_str());
+            }
+        }
+    }
+    rememberDilutionClaim();
+
+    char drainList[16];
+    char fillList[16];
+    appendMateList(dilutionDrainExtra, drainList, sizeof(drainList));
+    appendMateList(dilutionFillExtra, fillList, sizeof(fillList));
+    Serial.printf("[DILUTION] setup dreno R%d extras=%s | llenado R%d extras=%s\n",
+                  dilutionDrainRelay, drainList, dilutionFillRelay, fillList);
+
+    const bool changed = previousDrain != drainNow || previousFill != fillNow;
+    if (changed) {
+        dilutionStraySweepPending = true;
+    }
+    serviceDilutionRelayRelease(true);
+    if (changed && dilutionState != DILUTION_IDLE) {
+        reassertDilutionPhaseOutputs(previousDrain, previousFill);
+    }
+}
+
+uint32_t HydroControl::commandDilutionSlave(const String& mac, int relay, bool on) {
+    if (relay < 0 || relay > 7 || mac.length() == 0 || !dilutionSlaveRelayCallback) {
+        return 0;
+    }
+    uint8_t macBytes[6];
+    if (!parseDilutionMac(mac, macBytes)) {
+        return 0;
+    }
+    return dilutionSlaveRelayCallback(macBytes, relay, on, dilutionSlaveRelayCallbackUserData);
+}
+
+void HydroControl::cancelUnsentDilution(const String& mac, int relay) {
+    if (!dilutionCancelUnsent || relay < 0 || relay > 7 || mac.length() == 0) {
+        return;
+    }
+    uint8_t macBytes[6];
+    if (!parseDilutionMac(mac, macBytes)) {
+        return;
+    }
+    dilutionCancelUnsent(macBytes, relay, dilutionCancelUnsentUserData);
+}
+
+void HydroControl::reassertDilutionPhaseOutputs(uint8_t previousDrain, uint8_t previousFill) {
+    if (dilutionRadioBlocked()) {
+        return;
+    }
+    const bool drainPhase = dilutionState == DILUTION_WAIT_DRAIN_ACK || dilutionState == DILUTION_DRAINING;
+    const bool fillPhase = dilutionState == DILUTION_WAIT_FILL_ACK || dilutionState == DILUTION_FILLING;
+    const uint8_t drainNow = dilutionSideMask(true);
+    const uint8_t fillNow = dilutionSideMask(false);
+    if (drainPhase && drainNow == previousDrain) {
+        return;
+    }
+    if (fillPhase && fillNow == previousFill) {
+        return;
+    }
+    if (!drainPhase && !fillPhase) {
+        return;
+    }
+    Serial.println("[DILUTION] la fase adopta el setup nuevo");
+    if (drainPhase) {
+        const uint32_t id = setDilutionRelay(dilutionDrainRelay, true);
+        pulseDilutionSide(true, true);
+        if (dilutionState == DILUTION_WAIT_DRAIN_ACK && id != 0) {
+            beginDilutionValveWait(id, dilutionDrainRelay, true);
+        }
+        return;
+    }
+    setDilutionRelay(dilutionDrainRelay, false);
+    pulseDilutionSide(true, false);
+    const uint32_t id = setDilutionRelay(dilutionFillRelay, true);
+    pulseDilutionSide(false, true);
+    if (dilutionState == DILUTION_WAIT_FILL_ACK && id != 0) {
+        beginDilutionValveWait(id, dilutionFillRelay, true);
+    }
+}
+
+void HydroControl::serviceDilutionRelayRelease(bool force) {
+    const bool pending = dilutionReleaseDrain != 0 || dilutionReleaseFill != 0 || dilutionStraySweepPending;
+    if (!pending) {
+        return;
+    }
+    if (dilutionRadioBlocked() || !dilutionSlaveRelayCallback) {
+        return;
+    }
+    const unsigned long now = millis();
+    if (!force && dilutionReleaseAttemptMs != 0 && (now - dilutionReleaseAttemptMs) < 2000UL) {
+        return;
+    }
+    dilutionReleaseAttemptMs = now;
+
+    const uint8_t keep = (uint8_t)(dilutionSideMask(true) | dilutionSideMask(false));
+    const bool sameMac = dilutionDrainSlaveMac.equalsIgnoreCase(dilutionFillSlaveMac);
+    bool strayFailed = false;
+
+    auto absorb = [&](const String& mac, uint8_t& releaseBits) {
+        if (!dilutionStraySweepPending || mac.length() == 0 || !dilutionOnMaskQuery) {
+            if (dilutionStraySweepPending && mac.length() > 0 && !dilutionOnMaskQuery) {
+                strayFailed = true;
+            }
+            return;
+        }
+        uint8_t seen = 0;
+        uint8_t macBytes[6];
+        if (!parseDilutionMac(mac, macBytes) ||
+            !dilutionOnMaskQuery(macBytes, &seen, dilutionOnMaskQueryUserData)) {
+            strayFailed = true;
+            return;
+        }
+        const uint8_t extra = (uint8_t)(seen & (uint8_t)~keep & (uint8_t)~releaseBits);
+        if (extra != 0) {
+            for (int relay = 0; relay < 8; ++relay) {
+                if (extra & (uint8_t)(1u << relay)) {
+                    Serial.printf("[DILUTION] suelto R%d mac=%s (encendido fuera del setup)\n",
+                                  relay, mac.c_str());
+                }
+            }
+        }
+        releaseBits = (uint8_t)(releaseBits | (uint8_t)(seen & (uint8_t)~keep));
+    };
+
+    if (dilutionDrainSlaveMac.length() > 0) {
+        absorb(dilutionDrainSlaveMac, dilutionReleaseDrain);
+    }
+    if (dilutionFillSlaveMac.length() > 0 && !sameMac) {
+        absorb(dilutionFillSlaveMac, dilutionReleaseFill);
+    } else if (dilutionDrainSlaveMac.length() == 0) {
+        absorb(dilutionFillSlaveMac, dilutionReleaseFill);
+    }
+    if (dilutionStraySweepPending && !strayFailed) {
+        dilutionStraySweepPending = false;
+    }
+
+    auto flush = [&](const String& mac, uint8_t& bits) {
+        if (mac.length() == 0 || bits == 0) {
+            return;
+        }
+        uint8_t seen = 0;
+        bool havePhoto = false;
+        uint8_t macBytes[6];
+        if (dilutionOnMaskQuery && parseDilutionMac(mac, macBytes)) {
+            havePhoto = dilutionOnMaskQuery(macBytes, &seen, dilutionOnMaskQueryUserData);
+        }
+        for (int relay = 0; relay < 8; ++relay) {
+            const uint8_t bit = (uint8_t)(1u << relay);
+            if ((bits & bit) == 0) {
+                continue;
+            }
+            if ((keep & bit) != 0 || (havePhoto && (seen & bit) == 0)) {
+                bits = (uint8_t)(bits & (uint8_t)~bit);
+                continue;
+            }
+            commandDilutionSlave(mac, relay, false);
+        }
+    };
+
+    if (sameMac) {
+        dilutionReleaseDrain = (uint8_t)(dilutionReleaseDrain | dilutionReleaseFill);
+        dilutionReleaseFill = 0;
+        const String& mac = dilutionDrainSlaveMac.length() > 0 ? dilutionDrainSlaveMac : dilutionFillSlaveMac;
+        flush(mac, dilutionReleaseDrain);
+        rememberDilutionClaim();
+        return;
+    }
+    flush(dilutionDrainSlaveMac, dilutionReleaseDrain);
+    flush(dilutionFillSlaveMac, dilutionReleaseFill);
+    rememberDilutionClaim();
 }
 
 void HydroControl::pulseDilutionSide(bool drainSide, bool on) {
@@ -4069,6 +4352,21 @@ void HydroControl::pulseDilutionSide(bool drainSide, bool on) {
 void HydroControl::setDilutionSlaveRelayCallback(DilutionSlaveRelayCallback cb, void* userData) {
     dilutionSlaveRelayCallback = cb;
     dilutionSlaveRelayCallbackUserData = userData;
+}
+
+void HydroControl::setDilutionLinkQuery(DilutionLinkQuery cb, void* userData) {
+    dilutionLinkQuery = cb;
+    dilutionLinkQueryUserData = userData;
+}
+
+void HydroControl::setDilutionOnMaskQuery(DilutionOnMaskQuery cb, void* userData) {
+    dilutionOnMaskQuery = cb;
+    dilutionOnMaskQueryUserData = userData;
+}
+
+void HydroControl::setDilutionCancelUnsent(DilutionCancelUnsentFn cb, void* userData) {
+    dilutionCancelUnsent = cb;
+    dilutionCancelUnsentUserData = userData;
 }
 
 void HydroControl::resetFlowSession() {
@@ -4200,14 +4498,102 @@ void HydroControl::clearDilutionValveWait() {
     dilutionAckDeadlineMs = 0;
 }
 
-void HydroControl::notifyDilutionRelayAck(uint32_t commandId, bool success, bool actualOn) {
+void HydroControl::noteDilutionAck(int relay, bool on) {
+    dilutionLastAckRelay = relay;
+    dilutionLastAckOn = on;
+    dilutionLastAckMs = millis();
+}
+
+static bool parseDilutionMac(const String& mac, uint8_t out[6]) {
+    unsigned int b0, b1, b2, b3, b4, b5;
+    if (sscanf(mac.c_str(), "%x:%x:%x:%x:%x:%x", &b0, &b1, &b2, &b3, &b4, &b5) != 6) {
+        return false;
+    }
+    out[0] = (uint8_t)b0;
+    out[1] = (uint8_t)b1;
+    out[2] = (uint8_t)b2;
+    out[3] = (uint8_t)b3;
+    out[4] = (uint8_t)b4;
+    out[5] = (uint8_t)b5;
+    return true;
+}
+
+void HydroControl::logDilutionLink(unsigned long now) {
+    if (dilutionLinkLogMs != 0 && (now - dilutionLinkLogMs) < 5000UL) {
+        return;
+    }
+    dilutionLinkLogMs = now;
+
+    const bool fillPhase = dilutionState == DILUTION_WAIT_FILL_ACK || dilutionState == DILUTION_FILLING;
+    const String& mac = fillPhase ? dilutionFillSlaveMac : dilutionDrainSlaveMac;
+    const int relay = fillPhase ? dilutionFillRelay : dilutionDrainRelay;
+    bool online = false;
+    unsigned long sinceSec = 0;
+    uint8_t macBytes[6];
+    const bool haveMac = parseDilutionMac(mac, macBytes);
+    if (haveMac && dilutionLinkQuery) {
+        dilutionLinkQuery(macBytes, &online, &sinceSec, dilutionLinkQueryUserData);
+    }
+    const char* ackTxt = "espera";
+    if (dilutionLastAckRelay == relay && dilutionLastAckMs != 0) {
+        ackTxt = dilutionLastAckOn ? "ON" : "OFF";
+    }
+    Serial.printf("[DIL LINK] fase=%s mac=%s online=%d visto=%lus ack=R%d %s\n",
+                  getDilutionPhaseName(),
+                  mac.length() ? mac.c_str() : "-",
+                  online ? 1 : 0,
+                  sinceSec,
+                  relay,
+                  ackTxt);
+}
+
+bool HydroControl::dilutionLinkMute(unsigned long now) {
+    if (dilutionRadioBlocked()) {
+        dilutionLinkLostSinceMs = 0;
+        return false;
+    }
+    const bool fillPhase = dilutionState == DILUTION_WAIT_FILL_ACK || dilutionState == DILUTION_FILLING;
+    const String& mac = fillPhase ? dilutionFillSlaveMac : dilutionDrainSlaveMac;
+    if (!dilutionUsesSlaveDrain() && !dilutionUsesSlaveFill()) {
+        dilutionLinkLostSinceMs = 0;
+        return false;
+    }
+    bool online = false;
+    unsigned long sinceSec = 0;
+    uint8_t macBytes[6];
+    bool known = false;
+    if (parseDilutionMac(mac, macBytes) && dilutionLinkQuery) {
+        known = dilutionLinkQuery(macBytes, &online, &sinceSec, dilutionLinkQueryUserData);
+    }
+    if (known && online) {
+        dilutionLinkLostSinceMs = 0;
+        return false;
+    }
+    if (dilutionLinkLostSinceMs == 0) {
+        dilutionLinkLostSinceMs = now;
+        return false;
+    }
+    return (now - dilutionLinkLostSinceMs) >= DILUTION_LINK_LOST_ABORT_MS;
+}
+
+void HydroControl::notifyDilutionRelayAck(uint32_t commandId, bool success, bool actualOn, int relayNumber) {
     const uint32_t pending = dilutionPendingCommandId;
-    if (pending == 0 || commandId != pending) {
+    if (pending == 0 || !isDilutionAwaitingValve()) {
+        return;
+    }
+    const bool idMatch = commandId == pending;
+    const bool valveMatch = relayNumber >= 0 && relayNumber == dilutionPendingRelay;
+    if (!idMatch && !valveMatch) {
         return;
     }
     if (success && actualOn == dilutionPendingExpectOn) {
         dilutionAckResult = 1;
-    } else {
+        noteDilutionAck(relayNumber, actualOn);
+        Serial.printf("[DIL ACK] R%d esp=%u entra en dilución\n",
+                      relayNumber, static_cast<unsigned>(commandId));
+        return;
+    }
+    if (idMatch) {
         dilutionAckResult = -1;
     }
 }
@@ -4224,6 +4610,7 @@ void HydroControl::notifyDilutionObservedRelay(const uint8_t* mac, int relay, bo
     }
     if (state == dilutionPendingExpectOn) {
         dilutionAckResult = 1;
+        noteDilutionAck(relay, state);
     }
 }
 
@@ -4235,6 +4622,7 @@ void HydroControl::confirmDilutionValveAck() {
         dilutionStateStartMs = now;
         dilutionDrainStartMs = now;
         Serial.println("✅ [DILUTION] ACK dreno ON — contando litros");
+        Serial.printf("💧 [DILUTION] dreno 0.00 / %.2f L\n", dilutionTargetL);
         showMessage("Drenando...");
     } else if (dilutionState == DILUTION_WAIT_FILL_ACK) {
         dilutionState = DILUTION_FILLING;
@@ -4257,19 +4645,35 @@ bool HydroControl::processDilutionValveWait(unsigned long now) {
         return false;
     }
 
+    if (dilutionRadioBlocked()) {
+        dilutionAckDeadlineMs = now + 1000UL;
+        return true;
+    }
+
     const bool timedOut = (int32_t)(now - dilutionAckDeadlineMs) >= 0;
     if (ack != -1 && !timedOut) {
         return true;
     }
 
-    if (dilutionState == DILUTION_WAIT_DRAIN_ACK) {
-        Serial.println("❌ [DILUTION] dreno sin ACK — abortado (tanque intacto)");
+    if (dilutionLinkMute(now)) {
+        Serial.println("❌ [DILUTION] esclavo mudo — válvulas OFF, abortado");
         finishDilutionSequence(false);
         return true;
     }
 
-    // Fill: nunca abortar a OFF si el dreno ya salió. Reenviar ON.
-    Serial.println("⚠️ [DILUTION] fill sin ACK — reintento ON (no abortar)");
+    if (dilutionState == DILUTION_WAIT_DRAIN_ACK) {
+        Serial.println("⚠️ [DILUTION] dreno sin ACK — reintento ON");
+        const uint32_t retryId = setDilutionRelay(dilutionDrainRelay, true);
+        pulseDilutionSide(true, true);
+        if (retryId == 0) {
+            beginDilutionValveWait(1, dilutionDrainRelay, true);
+        } else {
+            beginDilutionValveWait(retryId, dilutionDrainRelay, true);
+        }
+        return true;
+    }
+
+    Serial.println("⚠️ [DILUTION] fill sin ACK — reintento ON");
     const uint32_t retryId = setDilutionRelay(dilutionFillRelay, true);
     pulseDilutionSide(false, true);
     if (retryId == 0) {
@@ -4357,6 +4761,17 @@ bool HydroControl::startEcDilution(float volumeLiters, const char* source) {
         return false;
     }
 #endif
+    if (dilutionRadioBlocked()) {
+        static unsigned long lastRadioLog = 0;
+        const unsigned long nowMs = millis();
+        if (nowMs - lastRadioLog >= 5000UL) {
+            lastRadioLog = nowMs;
+            Serial.println("[DILUTION] radio en provisioning — el ciclo no arranca");
+        }
+        return false;
+    }
+
+    serviceDilutionRelayRelease(true);
 
     dilutionTargetL = volumeLiters;
     dilutionProgressL = 0.0f;
@@ -4373,13 +4788,28 @@ bool HydroControl::startEcDilution(float volumeLiters, const char* source) {
         waterFlowSensor->reset();
     }
     dilutionLastPulseCount = waterFlowSensor ? waterFlowSensor->lastWindowPulses() : 0;
+    dilutionLinkLostSinceMs = 0;
+    dilutionLinkLogMs = 0;
+    dilutionLastAckRelay = -1;
+    dilutionLastAckOn = false;
+    dilutionLastAckMs = 0;
+
+    if (dilutionUsesSlaveDrain()) {
+        dilutionState = DILUTION_WAIT_DRAIN_ACK;
+        beginDilutionValveWait(0xFFFFFFFFu, dilutionDrainRelay, true);
+    }
 
     setDilutionRelay(dilutionFillRelay, false);
     pulseDilutionSide(false, false);
     const uint32_t drainCmd = setDilutionRelay(dilutionDrainRelay, true);
-    pulseDilutionSide(true, true);
     if (drainCmd == 0) {
-        Serial.println("[DILUTION] slave dreno no aceptó comando");
+        Serial.println("[DILUTION] dreno no aceptado — intento anulado, sin cola");
+        cancelUnsentDilution(dilutionDrainSlaveMac, dilutionDrainRelay);
+        for (int i = 0; i < 3; ++i) {
+            cancelUnsentDilution(dilutionDrainSlaveMac, dilutionDrainExtra[i]);
+        }
+        clearDilutionValveWait();
+        dilutionState = DILUTION_IDLE;
         if (waterFlowSensor) {
             waterFlowSensor->disable();
         }
@@ -4387,10 +4817,12 @@ bool HydroControl::startEcDilution(float volumeLiters, const char* source) {
         dilutionSequenceId = "";
         return false;
     }
+    pulseDilutionSide(true, true);
 
     if (dilutionUsesSlaveDrain()) {
-        dilutionState = DILUTION_WAIT_DRAIN_ACK;
-        beginDilutionValveWait(drainCmd, dilutionDrainRelay, true);
+        if (dilutionAckResult != 1) {
+            dilutionPendingCommandId = drainCmd;
+        }
         Serial.println("⏳ [DILUTION] esperando ACK dreno ON");
         showMessage("Ack dreno");
     } else {
@@ -4430,21 +4862,24 @@ void HydroControl::finishDilutionDrainPhase() {
         dilutionFillDurationMs = 60000UL;
     }
 
+    if (dilutionUsesSlaveFill()) {
+        dilutionState = DILUTION_WAIT_FILL_ACK;
+        beginDilutionValveWait(0xFFFFFFFFu, dilutionFillRelay, true);
+    }
+
     const uint32_t fillCmd = setDilutionRelay(dilutionFillRelay, true);
     pulseDilutionSide(false, true);
     Serial.printf("💧 [DILUTION] Dreno OK %.2f L — repondo até nível alto\n",
                   dilutionDrainMeasuredL);
 
     if (dilutionUsesSlaveFill()) {
-        if (fillCmd == 0) {
+        if (fillCmd == 0 && dilutionAckResult != 1) {
             Serial.println("❌ [DILUTION] fill ON rechazado — reintento en loop");
-            dilutionState = DILUTION_WAIT_FILL_ACK;
-            beginDilutionValveWait(1, dilutionFillRelay, true);
-        } else {
-            dilutionState = DILUTION_WAIT_FILL_ACK;
-            beginDilutionValveWait(fillCmd, dilutionFillRelay, true);
-            Serial.println("⏳ [DILUTION] esperando ACK fill ON");
+            dilutionPendingCommandId = 1;
+        } else if (dilutionAckResult != 1) {
+            dilutionPendingCommandId = fillCmd;
         }
+        Serial.println("⏳ [DILUTION] esperando ACK fill ON");
         showMessage("Ack fill");
     } else {
         dilutionState = DILUTION_FILLING;
@@ -4508,12 +4943,14 @@ void HydroControl::finishDilutionSequence(bool success) {
 }
 
 void HydroControl::processDilution() {
+    serviceDilutionRelayRelease(false);
     if (dilutionState == DILUTION_IDLE) {
         return;
     }
 
     const unsigned long now = millis();
     const float publishDeltaL = 0.1f;
+    logDilutionLink(now);
 
     if (processDilutionValveWait(now)) {
         return;
@@ -4526,9 +4963,14 @@ void HydroControl::processDilution() {
         }
         if (fabsf(dilutionProgressL - dilutionProgressPublishedL) >= publishDeltaL) {
             dilutionProgressPublishedL = dilutionProgressL;
+            Serial.printf("💧 [DILUTION] dreno %.2f / %.2f L\n", dilutionProgressL, dilutionTargetL);
             notifyEcOperationChanged();
         }
-        // Dreno: solo cierra por litros (YFB5). Válvula → flujo es secuencia; sin stall por “no flow”.
+        if (dilutionLinkMute(now)) {
+            Serial.println("❌ [DILUTION] esclavo mudo en dreno — válvulas OFF, abortado");
+            finishDilutionSequence(false);
+            return;
+        }
         if (dilutionProgressL >= (dilutionTargetL - 0.05f)) {
             finishDilutionDrainPhase();
         }
@@ -4536,6 +4978,11 @@ void HydroControl::processDilution() {
     }
 
     if (dilutionState == DILUTION_FILLING) {
+        if (dilutionLinkMute(now)) {
+            Serial.println("❌ [DILUTION] esclavo mudo en llenado — válvulas OFF, abortado");
+            finishDilutionSequence(false);
+            return;
+        }
         // Reposição: fin solo por nivel alto (L4). Sin timeout de aborto.
         bool tankHigh = isTankHighCapacitive();
 #if HIDRO_SIMULATE_WATER_LEVELS

@@ -52,3 +52,12 @@ Cada card **Função fixa** tem **Salvar tipagem**:
 | recharge_pump | fn_recharge_pump | water_level ≠ alto |
 
 Se a regra já existia e o operador a ativou, a tipagem **preserva** `enabled`.
+
+## Actualización 11 dic 2026
+
+- Id vivo en el master: `fn_recirculacao_continua`. `fn_circulation` queda como legado y se retira al upsert.
+- Si NVS no tiene `circ_slave_mac`, actuar esa regla siembra el target: `[CIRC] tipagem seeded from rule`.
+- `circ/config` con `enabled: false` solo hace `clearCirculationTarget` (`circulation cleared (NVS only)`). No borra la regla. `nvs_erase_key` → `NOT_FOUND` significa que las claves ya no estaban.
+- La web puede mostrar la regla tipada mientras la NVS del master está vacía. La puerta de Auto EC mira la NVS, no la fila de la web.
+
+Contrato del lazo que depende de esta puerta: [DILUCION_AUTO_COMPONENTE.md](../../../HIDROWAVE-main/docs/engineering/DILUCION_AUTO_COMPONENTE.md).

@@ -3865,8 +3865,7 @@ bool SupabaseClient::getECConfigFromSupabase(ECConfig& config) {
     config.tempo_recirculacao = configObj["tempo_recirculacao"] | 60;
     if (configObj.containsKey("dilution_auto_enabled")) {
         config.dilution_auto_enabled = configObj["dilution_auto_enabled"];
-    } else {
-        config.dilution_auto_enabled = configObj["auto_enabled"] | true;
+        config.dilution_auto_set = true;
     }
     config.dilution_drain_relay = configObj["dilution_drain_relay"] | -1;
     config.dilution_fill_relay = configObj["dilution_fill_relay"] | -1;

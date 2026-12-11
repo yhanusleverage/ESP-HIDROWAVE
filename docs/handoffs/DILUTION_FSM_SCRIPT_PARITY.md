@@ -11,7 +11,7 @@ Fuente script: [`data/procedure_templates/diluicao_hidraulica.json`](../../data/
 | Medir salida | progreso YFB5 | `wait_liters` (target L) | `sessionLiters >= liters` |
 | Cerrar dreno | → fill | `relay_action` role=`drain` OFF | — |
 | Abrir reposición | `diluting_filling` | `relay_action` role=`fill` ON | — |
-| Esperar alto | aguardando L1 | `wait_level` sensor=`level_1` value=`alto` | L1 wet (o SIM_HIGH en bancada) |
+| Esperar alto | aguardando L4 | `wait_level` sensor=`level_1` value=`alto` | Firmware 11/12/2026: L4 wet (`isTankHighCapacitive`). El template sigue diciendo `level_1`; no está alineado |
 | Cerrar fill | — | `relay_action` role=`fill` OFF | — |
 | Recirc pós-fill | `recirculating` | `recirc` (`seconds: 0` → `tempo_recirculacao`) | siempre tras fill OK |
 | Fin | `idle` | fin de script → release gate P1 | — |

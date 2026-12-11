@@ -139,7 +139,8 @@ bool ecConfigUnchanged(const ECConfig& config) {
            g_lastAppliedEcConfig.pulse_ml == config.pulse_ml &&
            g_lastAppliedEcConfig.pulse_gap_sec == config.pulse_gap_sec &&
            g_lastAppliedEcConfig.nutrientsJson == config.nutrientsJson &&
-           g_lastAppliedEcConfig.dilution_auto_enabled == config.dilution_auto_enabled &&
+           (!config.dilution_auto_set ||
+            g_lastAppliedEcConfig.dilution_auto_enabled == config.dilution_auto_enabled) &&
            g_lastAppliedEcConfig.dilution_drain_relay == config.dilution_drain_relay &&
            g_lastAppliedEcConfig.dilution_fill_relay == config.dilution_fill_relay &&
            (!config.dilution_mates_set ||
@@ -707,7 +708,7 @@ void HydroSystemCore::wireMasterManagerIntegration() {
                           currentState ? "ON" : "OFF", (unsigned)success);
         }
 
-        hydroControl.notifyDilutionRelayAck(commandId, success, currentState != 0);
+        hydroControl.notifyDilutionRelayAck(commandId, success, currentState != 0, relayNumber);
 
         const bool closedRuleTicket =
             completePendingRuleAck(commandId, success, currentState != 0);
@@ -793,9 +794,9 @@ void HydroSystemCore::setMasterManager(MasterSlaveManager* masterMgr) {
     Serial.println("✅ HydroSystemCore: MasterSlaveManager atualizado (late bind)");
     relayCoordinator.begin(&hydroControl, masterMgr);
     wireRelayCoordinatorPolicyCallbacks();
-    if (supabaseConnected) {
-        wireMasterManagerIntegration();
-    }
+    // El ACK del esclavo tiene que entrar en la dilución aunque Supabase HTTPS
+    // no haya conectado en el boot. Si no, [RELAY-ACK] llega y el contador no arranca.
+    wireMasterManagerIntegration();
     if (webServerManager) {
         webServerManager->setMasterManager(masterMgr);
     }
@@ -855,6 +856,9 @@ bool HydroSystemCore::begin() {
     hydroControl.setNutrientDoseCallback(&HydroSystemCore::onNutrientDoseStatic, this);
     hydroControl.setEcDilutionCallback(&HydroSystemCore::onEcDilutionStatic, this);
     hydroControl.setDilutionSlaveRelayCallback(&HydroSystemCore::onDilutionSlaveRelayStatic, this);
+    hydroControl.setDilutionLinkQuery(&HydroSystemCore::queryDilutionLink, this);
+    hydroControl.setDilutionOnMaskQuery(&HydroSystemCore::queryDilutionOnMask, this);
+    hydroControl.setDilutionCancelUnsent(&HydroSystemCore::cancelDilutionUnsent, this);
     hydroControl.setPhDoseCallback(&HydroSystemCore::onPhDoseStatic, this);
     hydroControl.setEcMetricCallback(&HydroSystemCore::onEcMetricStatic, this);
     hydroControl.setPhMetricCallback(&HydroSystemCore::onPhMetricStatic, this);
@@ -2653,12 +2657,75 @@ uint32_t HydroSystemCore::onDilutionSlaveRelayStatic(const uint8_t* mac, int rel
     return 0;
 }
 
+bool HydroSystemCore::queryDilutionLink(const uint8_t* mac, bool* online, unsigned long* sinceSec, void* userData) {
+    if (!online || !sinceSec) {
+        return false;
+    }
+    *online = false;
+    *sinceSec = 0;
+    auto* self = static_cast<HydroSystemCore*>(userData);
+    if (!self || !self->masterManager || !mac) {
+        return false;
+    }
+    TrustedSlave* slave = self->masterManager->getTrustedSlave(mac);
+    if (!slave) {
+        return false;
+    }
+    *online = self->masterManager->isSlaveReachable(*slave);
+    *sinceSec = slave->getTimeSinceLastSeen() / 1000UL;
+    return true;
+}
+
 uint32_t HydroSystemCore::handleDilutionSlaveRelay(const uint8_t* mac, int relay, bool on) {
     if (!mac) {
         return 0;
     }
+    if (EspNowChannelPolicy::isProvisioningStaSuspendActive() ||
+        (EspNowChannelPolicy::isProvisioningWindowActive() &&
+         !ESPNowController::hasWifiCredentialsAckLatched())) {
+        return 0;
+    }
     const String action = on ? "on" : "off";
     return relayCoordinator.actuateSlave(RelayOwner::AutoEcDilution, mac, relay, action, 0, 0);
+}
+
+bool HydroSystemCore::queryDilutionOnMask(const uint8_t* mac, uint8_t* onMask, void* userData) {
+    if (onMask) {
+        *onMask = 0;
+    }
+    auto* self = static_cast<HydroSystemCore*>(userData);
+    if (!self || !self->masterManager || !mac || !onMask) {
+        return false;
+    }
+    if (!self->relayCoordinator.isCirculationConfigured()) {
+        return false;
+    }
+    TrustedSlave* slave = self->masterManager->getTrustedSlave(mac);
+    if (!slave || slave->lastAllRelaysReceivedMs == 0) {
+        return false;
+    }
+    uint8_t mask = 0;
+    const uint8_t n = slave->numRelays > 8 ? 8 : slave->numRelays;
+    for (uint8_t i = 0; i < n; ++i) {
+        if (!slave->relayStates[i].state) {
+            continue;
+        }
+        const RelayTarget target = RelayTarget::remote(mac, (int)i);
+        if (self->relayCoordinator.isCirculationTarget(target)) {
+            continue;
+        }
+        mask = (uint8_t)(mask | (uint8_t)(1u << i));
+    }
+    *onMask = mask;
+    return true;
+}
+
+void HydroSystemCore::cancelDilutionUnsent(const uint8_t* mac, int relay, void* userData) {
+    auto* self = static_cast<HydroSystemCore*>(userData);
+    if (!self || !self->masterManager || !mac) {
+        return;
+    }
+    self->masterManager->dropUnsentRelayCommand(mac, relay);
 }
 
 void HydroSystemCore::onEcMetricStatic(const EcControllerMetricEvent* event, void* userData) {
@@ -4839,8 +4906,7 @@ bool HydroSystemCore::parseMqttEcConfigJson(const char* json, size_t len, ECConf
     config.tempo_recirculacao = o["tempo_recirculacao"] | 60;
     if (o.containsKey("dilution_auto_enabled")) {
         config.dilution_auto_enabled = o["dilution_auto_enabled"];
-    } else {
-        config.dilution_auto_enabled = config.auto_enabled;
+        config.dilution_auto_set = true;
     }
     config.dilution_drain_relay = o["dilution_drain_relay"] | -1;
     config.dilution_fill_relay = o["dilution_fill_relay"] | -1;
@@ -4957,7 +5023,9 @@ bool HydroSystemCore::applyECConfig(const ECConfig& config, const char* via) {
     hydroControl.setMaxStepEcFraction((float)config.aggressiveness);
     hydroControl.setEcPulseDosing((float)config.pulse_ml, (float)config.pulse_gap_sec, !replayEc);
     hydroControl.setConsumoEc24hEnabled(config.consumo_24h);
-    hydroControl.setDilutionAutoEnabled(config.dilution_auto_enabled, !replayEc);
+    if (config.dilution_auto_set) {
+        hydroControl.setDilutionAutoEnabled(config.dilution_auto_enabled, !replayEc);
+    }
     hydroControl.setDilutionSlaveRelays(
         config.dilution_drain_slave_mac,
         config.dilution_drain_relay,
@@ -5045,6 +5113,10 @@ bool HydroSystemCore::applyECConfig(const ECConfig& config, const char* via) {
     }
     hydroControl.saveECControllerConfig();
     ECConfig rememberedEc = config;
+    if (!config.dilution_auto_set) {
+        rememberedEc.dilution_auto_enabled = hydroControl.isDilutionAutoEnabled();
+        rememberedEc.dilution_auto_set = true;
+    }
     if (replayEc) {
         rememberedEc.volume = hydroControl.getECController().getVolume();
         rememberedEc.ec_setpoint = hydroControl.getECSetpoint();

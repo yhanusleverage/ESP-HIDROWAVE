@@ -506,6 +506,9 @@ private:
     static void onNutrientDoseStatic(const NutrientDoseEvent* event, void* userData);
     static void onEcDilutionStatic(const EcDilutionEvent* event, void* userData);
     static uint32_t onDilutionSlaveRelayStatic(const uint8_t* mac, int relay, bool on, void* userData);
+    static bool queryDilutionLink(const uint8_t* mac, bool* online, unsigned long* sinceSec, void* userData);
+    static bool queryDilutionOnMask(const uint8_t* mac, uint8_t* onMask, void* userData);
+    static void cancelDilutionUnsent(const uint8_t* mac, int relay, void* userData);
     static void onPhDoseStatic(const PhDoseEvent* event, void* userData);
     static void onEcMetricStatic(const EcControllerMetricEvent* event, void* userData);
     static void onPhMetricStatic(const PhControllerMetricEvent* event, void* userData);

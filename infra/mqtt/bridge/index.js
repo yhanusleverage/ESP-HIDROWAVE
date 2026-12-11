@@ -2134,6 +2134,19 @@ function macOrSkip(payload, key) {
   return mac;
 }
 
+function mateListOrSkip(payload, key) {
+  if (!Object.prototype.hasOwnProperty.call(payload, key)) return undefined;
+  if (!Array.isArray(payload[key])) return undefined;
+  const out = [];
+  for (const item of payload[key]) {
+    const n = Math.floor(Number(item));
+    if (!Number.isInteger(n) || n < 0 || n > 7 || out.includes(n)) continue;
+    out.push(n);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
 function hmiRelayOrSkip(payload, key) {
   if (!Object.prototype.hasOwnProperty.call(payload, key)) return undefined;
   const value = payload[key];
@@ -2206,6 +2219,10 @@ function validateHmiLoop(deviceId, payload) {
   if (dilDrainMac !== undefined) ec.dilution_drain_slave_mac = dilDrainMac;
   const dilFillMac = macOrSkip(payload, 'dilution_fill_slave_mac');
   if (dilFillMac !== undefined) ec.dilution_fill_slave_mac = dilFillMac;
+  const dilDrainMates = mateListOrSkip(payload, 'dilution_drain_mates');
+  if (dilDrainMates !== undefined) ec.dilution_drain_mates = dilDrainMates;
+  const dilFillMates = mateListOrSkip(payload, 'dilution_fill_mates');
+  if (dilFillMates !== undefined) ec.dilution_fill_mates = dilFillMates;
 
   const relayUp = hmiRelayOrSkip(payload, 'relay_ph_up');
   const relayDown = hmiRelayOrSkip(payload, 'relay_ph_down');
@@ -2257,7 +2274,7 @@ async function patchHmiLoop(row) {
   const ok = results.every(Boolean);
   if (ok) {
     console.log(
-      `[bridge] hmi_loop ${row.deviceId} ecA=${row.ec.aggressiveness ?? '-'} phA=${row.ph.aggressiveness ?? '-'} consEc=${row.ec.consumo_24h ?? '-'} consPh=${row.ph.consumo_24h ?? '-'}`
+      `[bridge] hmi_loop ${row.deviceId} ecA=${row.ec.aggressiveness ?? '-'} phA=${row.ph.aggressiveness ?? '-'} consEc=${row.ec.consumo_24h ?? '-'} consPh=${row.ph.consumo_24h ?? '-'} dX=${JSON.stringify(row.ec.dilution_drain_mates ?? [])} fX=${JSON.stringify(row.ec.dilution_fill_mates ?? [])}`
     );
   }
   return ok;
@@ -2278,6 +2295,8 @@ const EC_RETAIN_KEYS = [
   'dilution_fill_relay',
   'dilution_drain_slave_mac',
   'dilution_fill_slave_mac',
+  'dilution_drain_mates',
+  'dilution_fill_mates',
   'dilution_max_volume_l',
   'flowmeter_pulses_per_liter',
   'dilution_fill_flow_lps',
@@ -2326,7 +2345,14 @@ async function republishRetainedConfig(deviceId, kind) {
   }
   const body = { v: 1, device_id: deviceId };
   for (const key of keys) {
-    if (data[key] !== undefined) body[key] = data[key];
+    if (data[key] === undefined) continue;
+    if (
+      (key === 'dilution_drain_mates' || key === 'dilution_fill_mates') &&
+      !Array.isArray(data[key])
+    ) {
+      continue;
+    }
+    body[key] = data[key];
   }
   const topic = `hidrowave/${deviceId}/${kind}/config`;
   const published = await publishMqttJson(client, topic, body, { retain: true });

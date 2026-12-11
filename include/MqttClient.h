@@ -199,6 +199,8 @@ struct MqttHmiLoopReading {
     int dilutionFillRelay;
     char dilutionDrainMac[18];
     char dilutionFillMac[18];
+    int dilutionDrainMates[3];
+    int dilutionFillMates[3];
 };
 
 /** hidrowave/{id}/relay/state — doc mqtt/04 §3.4 */

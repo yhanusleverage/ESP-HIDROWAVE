@@ -88,6 +88,7 @@ struct ECConfig {
     unsigned long tempo_recirculacao;  // Em segundos
     String nutrientsJson;  // JSON string de nutrientes (não salvo em NVS, usado para cálculo local)
     bool dilution_auto_enabled;
+    bool dilution_auto_set;
     int dilution_drain_relay;
     int dilution_fill_relay;
     int dilution_drain_mates[3];

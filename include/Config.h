@@ -514,9 +514,13 @@
 #ifndef DILUTION_MAX_VOLUME_L_DEFAULT
 #define DILUTION_MAX_VOLUME_L_DEFAULT 50.0f
 #endif
-/** Esperar ACK ESP-NOW de válvula de dreno antes de contar litros. Fill reintenta, no aborta. */
+/** Reintentar ACK ESP-NOW de la válvula. No aborta el ciclo: solo reenvía ON. */
 #ifndef DILUTION_VALVE_ACK_TIMEOUT_MS
 #define DILUTION_VALVE_ACK_TIMEOUT_MS 10000UL
+#endif
+/** Esclavo inalcanzable durante este tiempo, con dilución activa: OFF y abortar. */
+#ifndef DILUTION_LINK_LOST_ABORT_MS
+#define DILUTION_LINK_LOST_ABORT_MS 30000UL
 #endif
 
 // Grow cycle P1: scripts de tanque (priority >= umbral) pausan Auto EC/pH

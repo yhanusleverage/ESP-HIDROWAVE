@@ -851,6 +851,16 @@ bool MqttClientWrapper::publishHmiLoop(const MqttHmiLoopReading& reading) {
         if (reading.dilutionFillMac[0]) {
             doc["dilution_fill_slave_mac"] = reading.dilutionFillMac;
         }
+        JsonArray drainMates = doc.createNestedArray("dilution_drain_mates");
+        JsonArray fillMates = doc.createNestedArray("dilution_fill_mates");
+        for (int i = 0; i < 3; ++i) {
+            if (reading.dilutionDrainMates[i] >= 0 && reading.dilutionDrainMates[i] <= 7) {
+                drainMates.add(reading.dilutionDrainMates[i]);
+            }
+            if (reading.dilutionFillMates[i] >= 0 && reading.dilutionFillMates[i] <= 7) {
+                fillMates.add(reading.dilutionFillMates[i]);
+            }
+        }
     }
 
     char payload[1024];
@@ -864,13 +874,23 @@ bool MqttClientWrapper::publishHmiLoop(const MqttHmiLoopReading& reading) {
     const bool published = mqtt.publish(topic.c_str(), payload, false);
     if (published) {
         Serial.printf(
-            "[MQTT] hmi_loop Aec=%.2f Aph=%.2f consEc=%d consPh=%d sp=%.0f/%.2f\n",
+            "[MQTT] hmi_loop Aec=%.2f Aph=%.2f consEc=%d consPh=%d sp=%.0f/%.2f "
+            "dil=%d dR=%d fR=%d dX=%d,%d,%d fX=%d,%d,%d\n",
             reading.aggressivenessEc,
             reading.aggressivenessPh,
             reading.consumoEc24h ? 1 : 0,
             reading.consumoPh24h ? 1 : 0,
             reading.ecSetpoint,
-            reading.phSetpoint);
+            reading.phSetpoint,
+            reading.dilutionAuto ? 1 : 0,
+            reading.dilutionDrainRelay,
+            reading.dilutionFillRelay,
+            reading.dilutionDrainMates[0],
+            reading.dilutionDrainMates[1],
+            reading.dilutionDrainMates[2],
+            reading.dilutionFillMates[0],
+            reading.dilutionFillMates[1],
+            reading.dilutionFillMates[2]);
     } else {
         Serial.println("[MQTT] hmi_loop publish failed");
     }

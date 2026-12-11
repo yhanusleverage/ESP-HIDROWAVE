@@ -2480,7 +2480,27 @@ void MasterSlaveManager::removeFromRetryQueue(uint32_t commandId, bool currentSt
     unlockPendingQueue();
 }
 
-// 🚨 NOVO: Enviar todos os comandos pendentes para um slave quando ele volta online
+void MasterSlaveManager::dropUnsentRelayCommand(const uint8_t* mac, int relayNumber) {
+    if (!mac || relayNumber < 0 || relayNumber > 7) {
+        return;
+    }
+    if (!lockPendingQueue(pdMS_TO_TICKS(200))) {
+        Serial.printf("[DILUTION] cola no anulada R%d — mutex\n", relayNumber);
+        return;
+    }
+    for (auto it = pendingRelayCommands.begin(); it != pendingRelayCommands.end();) {
+        if (!it->waitingForAck && it->relayNumber == relayNumber &&
+            memcmp(it->targetMac, mac, 6) == 0) {
+            Serial.printf("[DILUTION] cola anulada R%d esp=%u\n", relayNumber, it->commandId);
+            it = pendingRelayCommands.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    unlockPendingQueue();
+}
+
+// 🚨 NOVO: Enviar todos os comandos pendentes para um slave cuando ele volta online
 void MasterSlaveManager::sendPendingCommandsToSlave(const uint8_t* macAddress) {
     if (!initialized || !espNowController) return;
     
@@ -2532,6 +2552,12 @@ void MasterSlaveManager::processRelayCommandAck(const RelayCommandAck& ack, cons
     // Callback rápido (MQTT command_ack) — no bloquear cola
     if (relayAckCallback) {
         relayAckCallback(senderMac, ack.commandId, ack.success, ack.relayNumber, ack.currentState);
+    } else if (ack.relayNumber < 8) {
+        static bool missingAckCallbackLogged = false;
+        if (!missingAckCallbackLogged) {
+            missingAckCallbackLogged = true;
+            Serial.println("[CMD ACK] callback ausente — la dilución no ve este ACK");
+        }
     }
     
     TrustedSlave* slave = getTrustedSlave(senderMac);

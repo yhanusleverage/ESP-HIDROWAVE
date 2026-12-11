@@ -150,6 +150,10 @@ struct EcDilutionEvent {
 
 typedef void (*EcDilutionCallback)(const EcDilutionEvent* event, void* userData);
 typedef uint32_t (*DilutionSlaveRelayCallback)(const uint8_t* mac, int relayIndex, bool on, void* userData);
+typedef bool (*DilutionLinkQuery)(const uint8_t* mac, bool* online, unsigned long* sinceSec, void* userData);
+/** Máscara de relés vistos ON. false = todavía no hay foto fiable del esclavo. */
+typedef bool (*DilutionOnMaskQuery)(const uint8_t* mac, uint8_t* onMask, void* userData);
+typedef void (*DilutionCancelUnsentFn)(const uint8_t* mac, int relay, void* userData);
 
 class HydroControl {
 public:
@@ -316,7 +320,7 @@ public:
     }
     /** true si este relé es dreno/fill de la dilución en curso (bloquea Manual). */
     bool holdsDilutionValve(bool isLocal, const uint8_t* mac, int relay) const;
-    void notifyDilutionRelayAck(uint32_t commandId, bool success, bool actualOn);
+    void notifyDilutionRelayAck(uint32_t commandId, bool success, bool actualOn, int relayNumber = -1);
     void notifyDilutionObservedRelay(const uint8_t* mac, int relay, bool state, bool online);
     /** idle|drain|fill|recirc — telemetría [RES]/[FLOW]. */
     const char* getDilutionPhaseName() const {
@@ -350,6 +354,9 @@ public:
     /** Recirc física para opcode `recirc` (scripts de tanque). */
     void setProcedureRecircActive(bool active);
     void setDilutionSlaveRelayCallback(DilutionSlaveRelayCallback cb, void* userData);
+    void setDilutionLinkQuery(DilutionLinkQuery cb, void* userData);
+    void setDilutionOnMaskQuery(DilutionOnMaskQuery cb, void* userData);
+    void setDilutionCancelUnsent(DilutionCancelUnsentFn cb, void* userData);
     void setDilutionMaxVolumeL(float maxL);
     void setDilutionFillFlowLps(float lps);
     void setFlowmeterPulsesPerLiter(float ppl);
@@ -617,10 +624,25 @@ private:
     void* ecDilutionCallbackUserData;
     DilutionSlaveRelayCallback dilutionSlaveRelayCallback;
     void* dilutionSlaveRelayCallbackUserData;
+    DilutionLinkQuery dilutionLinkQuery;
+    void* dilutionLinkQueryUserData;
+    DilutionOnMaskQuery dilutionOnMaskQuery;
+    void* dilutionOnMaskQueryUserData;
+    DilutionCancelUnsentFn dilutionCancelUnsent;
+    void* dilutionCancelUnsentUserData;
+    uint8_t dilutionReleaseDrain;
+    uint8_t dilutionReleaseFill;
+    bool dilutionStraySweepPending;
+    unsigned long dilutionReleaseAttemptMs;
+    unsigned long dilutionLinkLostSinceMs;
+    unsigned long dilutionLinkLogMs;
+    int dilutionLastAckRelay;
+    bool dilutionLastAckOn;
+    unsigned long dilutionLastAckMs;
     volatile uint32_t dilutionPendingCommandId;
     volatile int8_t dilutionAckResult;  // 0=wait, 1=ok, -1=fail
-    int dilutionPendingRelay;
-    bool dilutionPendingExpectOn;
+    volatile int dilutionPendingRelay;
+    volatile bool dilutionPendingExpectOn;
     unsigned long dilutionAckDeadlineMs;
     
     // ✅ TEMPO MORTO (recirculação) - Aguardar após dosagem antes de medir EC novamente
@@ -722,10 +744,21 @@ private:
     bool startPhPulseOn(float flowMlPerS);
     void processDilution();
     uint32_t setDilutionRelay(int relayIndex, bool on);
+    bool dilutionRadioBlocked() const;
+    uint8_t dilutionSideMask(bool drainSide) const;
+    void noteDilutionSetup(uint8_t previousDrain, uint8_t previousFill);
+    void serviceDilutionRelayRelease(bool force);
+    uint32_t commandDilutionSlave(const String& mac, int relay, bool on);
+    void cancelUnsentDilution(const String& mac, int relay);
+    void reassertDilutionPhaseOutputs(uint8_t previousDrain, uint8_t previousFill);
+    void rememberDilutionClaim();
     void beginDilutionValveWait(uint32_t commandId, int relay, bool expectOn);
     void clearDilutionValveWait();
     void confirmDilutionValveAck();
     bool processDilutionValveWait(unsigned long now);
+    void logDilutionLink(unsigned long now);
+    bool dilutionLinkMute(unsigned long now);
+    void noteDilutionAck(int relay, bool on);
     bool dilutionUsesSlaveDrain() const { return dilutionDrainSlaveMac.length() > 0; }
     bool dilutionUsesSlaveFill() const { return dilutionFillSlaveMac.length() > 0; }
     bool dilutionMacMatches(const uint8_t* mac, const String& configured) const;

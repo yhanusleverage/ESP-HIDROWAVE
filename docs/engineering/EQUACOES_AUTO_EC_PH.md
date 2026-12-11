@@ -47,6 +47,8 @@ V_dreno = V · (1 − SP / EC)     [L]
 
 Drenar esa fracción y reponer agua (~0 µS). Techo hidráulico: `dilution_max_volume_l` (no es max_dose de pH).
 
+La fórmula no arranca sola. Hace falta el interruptor `dilution_auto_enabled` (`dilAuto`), distinto de Auto EC. Con el interruptor off el overshoot espera y el déficit de nutrientes sigue su ley. Contrato: [DILUCION_AUTO_COMPONENTE.md](../../../HIDROWAVE-main/docs/engineering/DILUCION_AUTO_COMPONENTE.md).
+
 ---
 
 ## Auto pH

@@ -1097,6 +1097,12 @@ bool HmiUartBridge::handleLoopControl(JsonDocument& doc) {
                 sizeof(loop.dilutionDrainMac) - 1);
         strncpy(loop.dilutionFillMac, hydro.getDilutionFillSlaveMac().c_str(),
                 sizeof(loop.dilutionFillMac) - 1);
+        const int* drainMates = hydro.getDilutionDrainMates();
+        const int* fillMates = hydro.getDilutionFillMates();
+        for (int i = 0; i < 3; ++i) {
+            loop.dilutionDrainMates[i] = drainMates ? drainMates[i] : -1;
+            loop.dilutionFillMates[i] = fillMates ? fillMates[i] : -1;
+        }
         ctx_.mqtt->publishHmiLoop(loop);
     }
     return true;
