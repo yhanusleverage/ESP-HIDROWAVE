@@ -266,6 +266,8 @@ private:
     unsigned long mqttConnectedSinceMs;
     unsigned long mqttRetainFloodLastMs;
     bool mqttRetainFloodClosed;
+    /** Tras MQTT connect: republicar circ/config retained desde NVS (cura broker). */
+    bool mqttCircHealPending;
     unsigned long lastRuleExecutedMirrorMs;
     bool mqttEcConfigReceived;
     bool mqttPhConfigReceived;
@@ -453,6 +455,7 @@ private:
                                          bool whileOn2, bool arriveOn2,
                                          const uint8_t* extraWhile2, const uint8_t* extraArrive2);
     static bool hmiApplyRelayRenameStatic(const char* mac, int relay, const char* name);
+    static bool hmiApplyCircBindStatic(const char* mac, int relay);
     bool applyHmiRuleSet(const char* ruleId, bool enabled);
     bool applyHmiRuleDelete(const char* ruleId);
     bool applyHmiRuleCreate(const char* name, const char* mac, int relay, const char* until,
@@ -463,6 +466,8 @@ private:
                             bool whileOn2, bool arriveOn2,
                             const uint8_t* extraWhile2, const uint8_t* extraArrive2);
     bool applyHmiRelayRename(const char* mac, int relay, const char* name);
+    /** Tipagem recirculação desde HMI (NVS + fn_* + MQTT retained + cloud). */
+    bool applyHmiCircBind(const char* mac, int relay);
     static HydroSystemCore* hmiBridgeInstance;
 #endif
     

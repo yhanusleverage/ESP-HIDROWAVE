@@ -187,12 +187,20 @@ if ($NpmInstall) {
 [void]$sb.AppendLine("ls -la $RemoteDir/index.js $RemoteDir/schedule-evaluator.js $RemoteDir/schedule-mqtt-publish.js")
 [void]$sb.AppendLine("sudo journalctl -u hidrowave-bridge -n 25 --no-pager | tail -n 25")
 
-$remoteScript = $sb.ToString()
-# Evitar que PowerShell expanda $STAMP: el heredoc remoto usa bash -s
-$remoteScript | & ssh @sshOpts $SshHost "bash -s"
+# LF only + archivo temp: el pipe de PowerShell a ssh reintroduce CRLF ("$'\r': command not found").
+$remoteScript = ($sb.ToString() -replace "`r`n", "`n" -replace "`r", "`n").Trim() + "`n"
+$localSh = Join-Path $env:TEMP "hw-bridge-install.sh"
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
+[System.IO.File]::WriteAllText($localSh, $remoteScript, $utf8NoBom)
+$remoteSh = "/tmp/hw-bridge-install.sh"
+Write-Host "SCP hw-bridge-install.sh"
+& scp @sshOpts $localSh "${SshHost}:${remoteSh}"
+if ($LASTEXITCODE -ne 0) { throw "scp failed: install script" }
+& ssh @sshOpts $SshHost "bash $remoteSh"
 if ($LASTEXITCODE -ne 0) {
   Write-Error "Remote install/restart failed (exit $LASTEXITCODE)."
 }
+Remove-Item -LiteralPath $localSh -ErrorAction SilentlyContinue
 
 Write-Section "OK"
 Write-Host "Runtime en $RemoteDir"

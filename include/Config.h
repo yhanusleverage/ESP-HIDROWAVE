@@ -340,11 +340,15 @@
 
 // ===== 4 SONDAS NPN VIA PCF8574 #1 (P0-P3) =====
 #define LEVEL_DEBOUNCE_MS 300
-#define LEVEL_POLL_MS 200              // Paridad 4level_sensors
-#define LEVEL_LOG_MS 1000              // Línea LEVEL en serial
+#define LEVEL_POLL_MS 200              // Poll I2C (sensing; no llena el serial)
+#define LEVEL_LOG_MS 5000              // Línea LEVEL en serial (antes 1s → spam)
 #define LEVEL_PCF_RETRY_MS 5000        // Reintento I2C si PCF niveles offline
 #define LEVEL_BUS_MISS_LIMIT 10        // Fallos I2C seguidos antes de soltar el último nivel
 #define LEVEL_NPN_ACTIVE_LOW 1         // NPN ON → LOW no PCF (directo, sin PC817)
+/** Republish MQTT levels aunque no cambie (cura UI/bridge si un on-change se perdió). */
+#ifndef MQTT_LEVELS_REPUBLISH_MS
+#define MQTT_LEVELS_REPUBLISH_MS 10000
+#endif
 // L1 base (P3) → L4 topo (P0). Ver LEVEL_LOGIC_VERSIONS.md
 #define LEVEL_SENSOR_PCF_PINS 3, 2, 1, 0
 

@@ -378,7 +378,13 @@ bool MqttClientWrapper::publishTelemetry(const MqttTelemetryReading& reading) {
         doc["humidity"] = reading.humidity;
     }
 
-    char payload[384];
+    // 768: device_id + sensores + L1–L4 + circ; 384 truncaba JSON → bridge no parchaba niveles.
+    char payload[768];
+    const size_t needed = measureJson(doc);
+    if (needed == 0 || needed >= sizeof(payload)) {
+        Serial.printf("[MQTT] telemetry JSON too big need=%u\n", static_cast<unsigned>(needed));
+        return false;
+    }
     size_t len = serializeJson(doc, payload, sizeof(payload));
     if (len == 0) {
         return false;
@@ -1237,6 +1243,39 @@ bool MqttClientWrapper::publishHmiRuleJson(const char* json) {
     const String topic = String("hidrowave/") + deviceId + "/hmi_rule_set";
     const bool published = mqtt.publish(topic.c_str(), json, false);
     Serial.printf("[MQTT] hmi_rule_set op=create %s\n", published ? "ok" : "fail");
+    return published;
+}
+
+bool MqttClientWrapper::publishCircConfig(bool enabled, const char* slaveMac, int relayIndex,
+                                          bool forceClear) {
+    if (!mqtt.connected() || deviceId.length() == 0 || circConfigTopic.length() == 0) {
+        return false;
+    }
+    StaticJsonDocument<256> doc;
+    doc["v"] = 1;
+    doc["device_id"] = deviceId;
+    if (!enabled || forceClear || !slaveMac || strlen(slaveMac) < 11 || relayIndex < 0 ||
+        relayIndex >= 8) {
+        doc["enabled"] = false;
+        doc["slave_mac"] = "";
+        doc["relay_index"] = -1;
+        doc["force"] = true;
+        doc["op"] = "clear";
+    } else {
+        doc["enabled"] = true;
+        doc["slave_mac"] = slaveMac;
+        doc["relay_index"] = relayIndex;
+    }
+    char payload[256];
+    const size_t len = serializeJson(doc, payload, sizeof(payload));
+    if (len == 0) {
+        return false;
+    }
+    const bool published = mqtt.publish(circConfigTopic.c_str(), payload, true);
+    Serial.printf("[MQTT] circ/config retained enabled=%d R%d %s\n",
+                  (doc["enabled"] | false) ? 1 : 0,
+                  (doc["relay_index"] | -1) + 1,
+                  published ? "ok" : "fail");
     return published;
 }
 

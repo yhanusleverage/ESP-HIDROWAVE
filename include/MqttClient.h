@@ -276,6 +276,12 @@ public:
     bool publishHmiRuleJson(const char* json);
     /** hidrowave/{id}/hmi_rule_set op=relay_name. El bridge escribe relay_slaves.relay_names. */
     bool publishHmiRelayName(const char* mac, int relay, const char* name);
+    /**
+     * hidrowave/{id}/circ/config retained — cura tipagem en el broker (y alinea HMI/web).
+     * forceClear=true publica enabled=false con force/op=clear.
+     */
+    bool publishCircConfig(bool enabled, const char* slaveMac, int relayIndex,
+                           bool forceClear = false);
 
     void setIncomingHandler(MqttIncomingHandler handler, void* userData);
 

@@ -153,6 +153,8 @@ let subscribedAt = 0;
 
 const lastTelemetryInsertByDevice = new Map();
 const lastLevelsEventByDevice = new Map();
+/** Último fingerprint L1–L4+wl aplicado — no throttle si el estado cambió. */
+const lastLevelsPayloadByDevice = new Map();
 const lastHeartbeatUpsertByDevice = new Map();
 const lastHeartbeatAtByDevice = new Map();
 const lastEcOperationSnapshotByDevice = new Map();
@@ -1457,8 +1459,13 @@ async function handleTelemetry(topic, message) {
     return;
   }
 
+  // Niveles siempre: el throttle 30s no debe dejar device_status en 2/4 mientras el Master ya es medio_alto.
+  if (validated.deviceStatusPatch) {
+    await patchDeviceLevel(deviceId, validated.deviceStatusPatch);
+  }
+
   if (shouldThrottle(lastTelemetryInsertByDevice, deviceId, telemetryThrottleMs)) {
-    console.log(`[bridge] Throttled telemetry ${deviceId} (< ${telemetryThrottleMs}ms)`);
+    console.log(`[bridge] Throttled telemetry hydro/env ${deviceId} (< ${telemetryThrottleMs}ms)`);
     return;
   }
 
@@ -1466,9 +1473,6 @@ async function handleTelemetry(topic, message) {
     await insertHydro(validated.hydroRow, validated.sensorFields);
   } else {
     console.log(`[bridge] telemetry ${deviceId} — skip hydro (sem niveles/sensores)`);
-  }
-  if (validated.deviceStatusPatch) {
-    await patchDeviceLevel(deviceId, validated.deviceStatusPatch);
   }
   if (validated.envReceived) {
     logEnvironmentValues(
@@ -1511,12 +1515,24 @@ async function handleLevels(topic, message) {
     return;
   }
 
-  if (shouldThrottle(lastLevelsEventByDevice, deviceId, levelsEventThrottleMs)) {
+  // Anti-flood: si el estado cambió, nunca descartar (cura 2/4 vs medio_alto en Master).
+  const prev = lastLevelsPayloadByDevice.get(deviceId);
+  const fingerprint = [
+    patch.level_1,
+    patch.level_2,
+    patch.level_3,
+    patch.level_4,
+    patch.water_level,
+    patch.water_level_ok,
+  ].join('|');
+  const sameAsPrev = prev === fingerprint;
+  if (sameAsPrev && shouldThrottle(lastLevelsEventByDevice, deviceId, levelsEventThrottleMs)) {
     console.log(
       `[bridge] Throttled levels ${deviceId} (< ${levelsEventThrottleMs}ms anti-flood)`
     );
     return;
   }
+  lastLevelsPayloadByDevice.set(deviceId, fingerprint);
 
   await patchDeviceLevel(deviceId, patch);
 }
@@ -3123,8 +3139,20 @@ async function releaseDeviceRulesForNewOwner(deviceId) {
     }
   }
 
-  const cleared = await publishRetainedEmpty(`hidrowave/${deviceId}/circ/config`);
+  // Clear tipagem con force (Master ignora soft/empty retained tras reboot).
+  const circTopic = `hidrowave/${deviceId}/circ/config`;
+  const circClear = {
+    v: 1,
+    device_id: deviceId,
+    enabled: false,
+    slave_mac: '',
+    relay_index: -1,
+    force: true,
+    op: 'clear',
+  };
+  const cleared = await publishMqttJson(client, circTopic, circClear, { retain: true });
   if (!cleared?.ok) {
+    console.error(`[bridge] owner-change circ/config clear failed ${deviceId}`);
     return false;
   }
 
@@ -3744,7 +3772,10 @@ async function handleHmiRuleSet(topic, message) {
       rule_name: String(payload.rule_name || ruleId).slice(0, 80),
       rule_description: String(payload.rule_description || 'Creada en el HMI'),
       rule_json: ruleJson,
-      enabled: false,
+      enabled:
+        payload.enabled === true ||
+        payload.enabled === 1 ||
+        payload.enabled === '1',
       priority: Number.isFinite(Number(payload.priority)) ? Number(payload.priority) : 40,
       updated_at: new Date().toISOString(),
       created_by: 'hmi',

@@ -212,6 +212,10 @@ bool HydroSystemCore::hmiApplyRelayRenameStatic(const char* mac, int relay, cons
     return hmiBridgeInstance ? hmiBridgeInstance->applyHmiRelayRename(mac, relay, name) : false;
 }
 
+bool HydroSystemCore::hmiApplyCircBindStatic(const char* mac, int relay) {
+    return hmiBridgeInstance ? hmiBridgeInstance->applyHmiCircBind(mac, relay) : false;
+}
+
 /** Pega el JSON guardado como objeto real. serialized() no se puede leer después. */
 static bool pasteStoredObject(JsonDocument& dest, const char* key, const String& raw) {
     if (raw.length() == 0) {
@@ -321,6 +325,9 @@ bool HydroSystemCore::applyHmiRuleDelete(const char* ruleId) {
     if (!ruleId || !ruleId[0] || !decisionEngineReady) {
         return false;
     }
+    const bool wasCircFn =
+        strcmp(ruleId, "fn_recirculacao_continua") == 0 ||
+        strcmp(ruleId, "fn_circulation") == 0;
     DecisionRule* rule = decisionEngine.getRule(String(ruleId));
     if (rule) {
         if (rule->enabled) {
@@ -334,10 +341,84 @@ bool HydroSystemCore::applyHmiRuleDelete(const char* ruleId) {
         return false;
     }
     decisionEngine.saveRulesToFile();
+    if (wasCircFn) {
+        relayCoordinator.clearCirculationTarget();
+#if ENABLE_MQTT
+        mqttClient.publishCircConfig(false, nullptr, -1, true);
+#endif
+    }
 #if ENABLE_MQTT
     mqttClient.publishHmiRuleDelete(ruleId);
 #endif
     Serial.printf("[REGLA] delete %s\n", ruleId);
+    return true;
+}
+
+bool HydroSystemCore::applyHmiCircBind(const char* mac, int relay) {
+    if (!mac || strlen(mac) < 11 || relay < 0 || relay > 7) {
+        return false;
+    }
+    uint8_t macBytes[6];
+    int values[6];
+    if (sscanf(mac, "%x:%x:%x:%x:%x:%x",
+               &values[0], &values[1], &values[2],
+               &values[3], &values[4], &values[5]) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) {
+        macBytes[i] = static_cast<uint8_t>(values[i]);
+    }
+    char macNorm[18];
+    snprintf(macNorm, sizeof(macNorm), "%02X:%02X:%02X:%02X:%02X:%02X",
+             macBytes[0], macBytes[1], macBytes[2], macBytes[3], macBytes[4], macBytes[5]);
+
+    relayCoordinator.setCirculationTarget(macBytes, relay);
+    if (!upsertFnCirculationRule(macNorm, relay, true)) {
+        Serial.println("[CIRC] HMI tipagem NVS ok, fn_* upsert fallo");
+    }
+    bool ruleEnabled = false;
+    if (DecisionRule* existing = decisionEngine.getRule("fn_recirculacao_continua")) {
+        ruleEnabled = existing->enabled;
+    }
+#if ENABLE_MQTT
+    mqttClient.publishCircConfig(true, macNorm, relay);
+    // Sync cloud decision_rules via bridge hmi_rule_set (misma forma que create HMI).
+    {
+        StaticJsonDocument<768> doc;
+        doc["v"] = 1;
+        doc["op"] = "create";
+        doc["device_id"] = getDeviceID();
+        doc["rule_id"] = "fn_recirculacao_continua";
+        doc["rule_name"] = "Recirculação contínua";
+        doc["rule_description"] =
+            "Bomba de circulação via tipagem HMI. Inactiva até ativar.";
+        doc["enabled"] = ruleEnabled;
+        doc["priority"] = 30;
+        JsonObject ruleJson = doc.createNestedObject("rule_json");
+        ruleJson["priority"] = 30;
+        ruleJson["source"] = "hydraulic_roles";
+        ruleJson["hydraulic_role"] = "circulation_pump";
+        ruleJson["i18n_key"] = "rules.fn_circulation";
+        ruleJson["interval_between_executions"] = 60;
+        JsonObject condition = ruleJson.createNestedObject("condition");
+        condition["type"] = "time_window";
+        condition["sensor_name"] = "time_window";
+        JsonArray actions = ruleJson.createNestedArray("actions");
+        JsonObject action = actions.createNestedObject();
+        action["type"] = "relay_on";
+        action["target_relay"] = relay;
+        action["target_device_id"] = macNorm;
+        action["duration_ms"] = 0;
+        char payload[768];
+        if (serializeJson(doc, payload, sizeof(payload)) > 0) {
+            mqttClient.publishHmiRuleJson(payload);
+        }
+    }
+#endif
+#if ENABLE_HMI_UART
+    hmiUartBridge.sendRulesList();
+#endif
+    Serial.printf("[CIRC] HMI tipagem → %s R%d\n", macNorm, relay + 1);
     return true;
 }
 
@@ -653,6 +734,7 @@ HydroSystemCore::HydroSystemCore(WebServerTask* webTask, ESPNowController* espNo
     mqttConnectedSinceMs(0),
     mqttRetainFloodLastMs(0),
     mqttRetainFloodClosed(false),
+    mqttCircHealPending(false),
     lastRuleExecutedMirrorMs(0),
     mqttEcConfigReceived(false),
     mqttPhConfigReceived(false),
@@ -1007,6 +1089,7 @@ bool HydroSystemCore::begin() {
         hmiCtx.applyRuleDeleteFn = &HydroSystemCore::hmiApplyRuleDeleteStatic;
         hmiCtx.applyRuleCreateFn = &HydroSystemCore::hmiApplyRuleCreateStatic;
         hmiCtx.applyRelayRenameFn = &HydroSystemCore::hmiApplyRelayRenameStatic;
+        hmiCtx.applyCircBindFn = &HydroSystemCore::hmiApplyCircBindStatic;
         hmiUartBridge.attach(hmiCtx);
         hmiUartBridge.begin();
     }
@@ -1359,11 +1442,24 @@ void HydroSystemCore::loop() {
             mqttConnectedSinceMs = now;
             mqttRetainFloodLastMs = now;
             mqttRetainFloodClosed = false;
+            mqttCircHealPending = true;
+        }
+        // Tras ~2.5s de connect (post-retain): republicar tipagem NVS → cura broker vacío.
+        if (mqttCircHealPending &&
+            (now - mqttConnectedSinceMs) >= 2500UL) {
+            if (relayCoordinator.isCirculationConfigured()) {
+                const RelayTarget circ = relayCoordinator.getCirculationTarget();
+                const String macStr = ESPNowController::macToString(circ.slaveMac);
+                mqttClient.publishCircConfig(true, macStr.c_str(), circ.relay);
+                Serial.println("[MQTT] circ/config heal from NVS");
+            }
+            mqttCircHealPending = false;
         }
     } else {
         mqttConnectedSinceMs = 0;
         mqttRetainFloodLastMs = 0;
         mqttRetainFloodClosed = false;
+        mqttCircHealPending = false;
     }
     EspNowChannelPolicy::setMqttConnected(mqttClient.isConnected());
 #else
@@ -2456,14 +2552,17 @@ void HydroSystemCore::maybePublishMqttLevelsOnChange() {
         strncmp(lastMqttWaterLevel, wl, sizeof(lastMqttWaterLevel)) != 0 ||
         strncmp(lastMqttInterlockMode, im, sizeof(lastMqttInterlockMode)) != 0;
 
-    if (!changed) {
-        return;
-    }
-
-    // Anti-flood curto (debounce hardware já é LEVEL_DEBOUNCE_MS)
     const unsigned long now = millis();
-    if (mqttLevelsFingerprintValid && (now - lastMqttLevelsPublishMs) < 300UL) {
-        return;
+    if (changed) {
+        // Anti-flood curto (debounce hardware já é LEVEL_DEBOUNCE_MS)
+        if (mqttLevelsFingerprintValid && (now - lastMqttLevelsPublishMs) < 300UL) {
+            return;
+        }
+    } else {
+        // Heartbeat suave: re-publica para curar UI/bridge se um on-change se perdeu
+        if ((now - lastMqttLevelsPublishMs) < MQTT_LEVELS_REPUBLISH_MS) {
+            return;
+        }
     }
 
     publishMqttLevels();
@@ -5332,12 +5431,20 @@ bool HydroSystemCore::applyCirculationConfigMqtt(const char* payload, size_t len
     int relayIndex = doc["relay_index"] | doc["relayIndex"] | -1;
 
     if (!enabled || !macStr || strlen(macStr) < 11 || relayIndex < 0 || relayIndex >= 8) {
-        if (mqttRetainReplay() && relayCoordinator.isCirculationConfigured()) {
-            Serial.println("[MQTT] circ/config replay — bomba se mantiene");
+        const bool forceClear =
+            (doc["force"] | false) ||
+            (strcmp(doc["op"] | "", "clear") == 0);
+        // Soft/retained clear sin force: no borra tipagem NVS (evita pérdida tras flash/reboot).
+        if (!forceClear) {
+            if (relayCoordinator.isCirculationConfigured()) {
+                Serial.println("[MQTT] circ/config soft clear ignorado — tipagem NVS intacta");
+            } else {
+                Serial.println("[MQTT] circ/config soft clear — sin tipagem NVS");
+            }
             return true;
         }
         relayCoordinator.clearCirculationTarget();
-        Serial.println("[MQTT] circ/config → circulation cleared (NVS only)");
+        Serial.println("[MQTT] circ/config → circulation cleared (NVS only, force)");
         return true;
     }
 

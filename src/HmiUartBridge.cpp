@@ -1871,20 +1871,23 @@ void HmiUartBridge::sendRulesList() {
     }
     uint8_t sent = 0;
     if (ctx_.decisionEngine) {
-        for (const DecisionRule &rule : ctx_.decisionEngine->getAllRules()) {
+        const auto &all = ctx_.decisionEngine->getAllRules();
+        auto emitOne = [&](const DecisionRule &rule) {
             if (sent >= 8) {
-                break;
+                return;
             }
             RuleSnap snap;
             fillSnap(rule, snap);
             const char *name = rule.name.length() ? rule.name.c_str() : rule.id.c_str();
+            const bool isFn = rule.id.startsWith("fn_") || rule.id.startsWith("FN_");
             logRuleLine(name, snap.level, rule.enabled);
             StaticJsonDocument<2400> doc;
             doc["t"] = "rule";
             doc["id"] = rule.id;
             doc["name"] = name;
             doc["enabled"] = rule.enabled ? 1 : 0;
-            doc["level"] = snap.level;
+            doc["kind"] = isFn ? "fn" : "motor";
+            doc["level"] = isFn ? "tipada" : snap.level;
             JsonArray steps = doc.createNestedArray("steps");
             JsonArray relays = doc.createNestedArray("relays");
             for (uint8_t i = 0; i < snap.n; ++i) {
@@ -1906,8 +1909,22 @@ void HmiUartBridge::sendRulesList() {
                     }
                 }
             }
+            if (isFn && snap.n == 0) {
+                steps.add("Tipagem fija — recirculación");
+            }
             emitJson(doc);
             sent++;
+        };
+        // fn_* primero (tipadas simples visibles en HMI)
+        for (const DecisionRule &rule : all) {
+            if (rule.id.startsWith("fn_") || rule.id.startsWith("FN_")) {
+                emitOne(rule);
+            }
+        }
+        for (const DecisionRule &rule : all) {
+            if (!(rule.id.startsWith("fn_") || rule.id.startsWith("FN_"))) {
+                emitOne(rule);
+            }
         }
     }
     StaticJsonDocument<64> endDoc;
@@ -2020,6 +2037,15 @@ bool HmiUartBridge::handleRelayRename(JsonDocument &doc) {
     return ctx_.applyRelayRenameFn(mac, relay, name);
 }
 
+bool HmiUartBridge::handleCircBind(JsonDocument &doc) {
+    const char *mac = doc["mac"] | "";
+    const int relay = doc["relay"] | -1;
+    if (!ctx_.applyCircBindFn) {
+        return false;
+    }
+    return ctx_.applyCircBindFn(mac, relay);
+}
+
 bool HmiUartBridge::handleCommand(JsonDocument& doc) {
     const char* t = doc["t"] | "";
     if (strcmp(t, "cmd") != 0) {
@@ -2122,6 +2148,8 @@ bool HmiUartBridge::handleCommand(JsonDocument& doc) {
         sendRulesList();
         sendCmdAck(action, true);
         return true;
+    } else if (strcmp(action, "circ_bind") == 0) {
+        ok = handleCircBind(doc);
     } else if (strcmp(action, "rule_set") == 0) {
         ok = handleRuleSet(doc);
     } else if (strcmp(action, "rule_delete") == 0) {

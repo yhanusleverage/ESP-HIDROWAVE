@@ -41,6 +41,8 @@ public:
                                   const uint8_t* extraWhile2, const uint8_t* extraArrive2) = nullptr;
         /** Guarda el nombre Atlas en el catálogo y lo publica a la web. */
         bool (*applyRelayRenameFn)(const char* mac, int relay, const char* name) = nullptr;
+        /** Tipagem bomba recirculação (igual web: NVS + fn_recirculacao_continua). */
+        bool (*applyCircBindFn)(const char* mac, int relay) = nullptr;
     };
 
     void attach(const Context& ctx);
@@ -68,6 +70,8 @@ public:
     void notifyRelayState(const uint8_t mac[6], int relay, bool on);
     /** Empuja el catálogo de nombres de relé al HMI. */
     void pushRelayCatalog();
+    /** Empuja lista de reglas (fn_* primero) al HMI. */
+    void sendRulesList();
 
 private:
     static const size_t kJsonCapacity = 1536;
@@ -119,7 +123,7 @@ private:
     bool handleRuleDelete(JsonDocument& doc);
     bool handleRuleCreate(JsonDocument& doc);
     bool handleRelayRename(JsonDocument& doc);
-    void sendRulesList();
+    bool handleCircBind(JsonDocument& doc);
     void syncPumpFlowToCloud(int target);
     void scheduleRestart(unsigned long delayMs);
     /** true si MAC+relay está lastreado a regra enabled o ciclo Auto. */
