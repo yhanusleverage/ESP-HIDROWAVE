@@ -69,6 +69,7 @@ const TOPICS = [
   'hidrowave/+/procedure_finished',
   'hidrowave/+/relay/state',
   'hidrowave/+/hmi_rule_set',
+  'hidrowave/+/circ/config',
 ];
 
 const EC_OPERATION_STATES = new Set([
@@ -3675,6 +3676,143 @@ function macKey(mac) {
   return String(mac || '').trim().toUpperCase();
 }
 
+/** Reglas fn de recirculação — espejo de tipagem P1 en relay_master.hydraulic_roles_json */
+const CIRC_FN_RULE_IDS = new Set(['fn_recirculacao_continua', 'fn_circulation']);
+
+function isCircFnRuleId(ruleId) {
+  return CIRC_FN_RULE_IDS.has(String(ruleId || '').trim());
+}
+
+function parseDeviceIdFromCircConfigTopic(topic) {
+  const parts = String(topic || '').split('/');
+  if (
+    parts.length !== 4 ||
+    parts[0] !== 'hidrowave' ||
+    parts[2] !== 'circ' ||
+    parts[3] !== 'config'
+  ) {
+    return null;
+  }
+  return parts[1];
+}
+
+function extractCircBindingFromRuleJson(ruleJson) {
+  if (!ruleJson || typeof ruleJson !== 'object') return null;
+  const actions = Array.isArray(ruleJson.actions) ? ruleJson.actions : [];
+  for (const action of actions) {
+    if (!action || typeof action !== 'object') continue;
+    const mac = macKey(action.target_device_id || action.slave_mac || action.slaveMac || '');
+    const relay = Number(action.target_relay ?? action.relay_index ?? action.relayIndex);
+    if (SLAVE_MAC_RE.test(mac) && Number.isInteger(relay) && relay >= 0 && relay <= 7) {
+      return { slaveMac: mac, relayIndex: relay };
+    }
+  }
+  return null;
+}
+
+/**
+ * Espejo tipagem Core/HMI → UI web (Automação lee hydraulic_roles_json).
+ * binding=null → quita circulation_pump; no toca otras roles.
+ */
+async function syncHydraulicCirculationRole(deviceId, binding) {
+  if (!deviceId || !isValidDeviceId(deviceId)) return;
+
+  const { data, error } = await supabase
+    .from('relay_master')
+    .select('device_id, hydraulic_roles_json, user_email')
+    .eq('device_id', deviceId)
+    .maybeSingle();
+  if (error) {
+    console.error(`[bridge] hydraulic_roles fetch ${deviceId}:`, error.message);
+    return;
+  }
+
+  const roles =
+    data?.hydraulic_roles_json && typeof data.hydraulic_roles_json === 'object'
+      ? { ...data.hydraulic_roles_json }
+      : {};
+
+  if (binding?.slaveMac && Number.isInteger(binding.relayIndex)) {
+    roles.circulation_pump = {
+      target: 'slave',
+      slaveMac: binding.slaveMac,
+      relayIndex: binding.relayIndex,
+    };
+  } else {
+    delete roles.circulation_pump;
+  }
+
+  const payload = {
+    device_id: deviceId,
+    hydraulic_roles_json: roles,
+    updated_at: new Date().toISOString(),
+  };
+
+  if (data?.device_id) {
+    const { error: updErr } = await supabase
+      .from('relay_master')
+      .update(payload)
+      .eq('device_id', deviceId);
+    if (updErr) {
+      console.error(`[bridge] hydraulic_roles patch ${deviceId}:`, updErr.message);
+      return;
+    }
+  } else {
+    const { error: insErr } = await supabase.from('relay_master').insert({
+      ...payload,
+      user_email: 'system@hydrowave.local',
+    });
+    if (insErr) {
+      console.error(`[bridge] hydraulic_roles insert ${deviceId}:`, insErr.message);
+      return;
+    }
+  }
+
+  console.log(
+    `[bridge] hydraulic_roles ${deviceId} circulation_pump=${
+      binding ? `${binding.slaveMac} R${binding.relayIndex}` : 'cleared'
+    }`
+  );
+}
+
+async function handleCircConfig(topic, message) {
+  const deviceId = parseDeviceIdFromCircConfigTopic(topic);
+  if (!deviceId || !isValidDeviceId(deviceId)) return;
+
+  let payload;
+  try {
+    payload = JSON.parse(message.toString());
+  } catch {
+    console.warn(`[bridge] Invalid JSON on ${topic}`);
+    return;
+  }
+  if (payload.device_id && String(payload.device_id) !== deviceId) {
+    console.warn(`[bridge] Rejected ${topic}: device_id mismatch`);
+    return;
+  }
+
+  const enabled = payload.enabled === true || payload.enabled === 1 || payload.enabled === '1';
+  const forceClear =
+    payload.force === true ||
+    payload.force === 1 ||
+    String(payload.op || '').trim() === 'clear';
+  const mac = macKey(payload.slave_mac || payload.slaveMac || '');
+  const relay = Number(payload.relay_index ?? payload.relayIndex);
+
+  if (enabled && SLAVE_MAC_RE.test(mac) && Number.isInteger(relay) && relay >= 0 && relay <= 7) {
+    await syncHydraulicCirculationRole(deviceId, { slaveMac: mac, relayIndex: relay });
+    return;
+  }
+
+  // Misma política que el Master: soft clear sin force no borra tipagem cloud.
+  if (!forceClear) {
+    console.log(`[bridge] circ/config soft clear ignored for hydraulic_roles ${deviceId}`);
+    return;
+  }
+
+  await syncHydraulicCirculationRole(deviceId, null);
+}
+
 async function handleHmiRelayName(deviceId, payload) {
   const mac = macKey(payload.mac);
   const relay = Number(payload.relay);
@@ -3757,6 +3895,9 @@ async function handleHmiRuleSet(topic, message) {
       { v: 1, op: 'delete', device_id: deviceId, rule_id: ruleId },
       { retain: true }
     );
+    if (isCircFnRuleId(ruleId)) {
+      await syncHydraulicCirculationRole(deviceId, null);
+    }
     console.log(`[bridge] hmi_rule_set delete ${deviceId} ${ruleId} mqtt=${published.ok}`);
     return;
   }
@@ -3798,6 +3939,12 @@ async function handleHmiRuleSet(topic, message) {
       return;
     }
     const published = await publishRuleUpsertMqtt(client, deviceId, row);
+    if (isCircFnRuleId(ruleId)) {
+      const binding = extractCircBindingFromRuleJson(ruleJson);
+      if (binding) {
+        await syncHydraulicCirculationRole(deviceId, binding);
+      }
+    }
     console.log(`[bridge] hmi_rule_set create ${deviceId} ${ruleId} mqtt=${published.ok}`);
     return;
   }
@@ -3884,6 +4031,8 @@ client.on('message', (topic, message, packet) => {
       await handleRelayState(topic, message);
     } else if (suffix === 'hmi_rule_set') {
       await handleHmiRuleSet(topic, message);
+    } else if (topic.endsWith('/circ/config')) {
+      await handleCircConfig(topic, message);
     }
   };
   run().catch((e) => {
