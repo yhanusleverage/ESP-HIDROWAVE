@@ -2166,6 +2166,14 @@ bool HmiUartBridge::handleCommand(JsonDocument& doc) {
         sendSlavesList();
         sendCmdAck(action, true);
         return true;
+    } else if (strcmp(action, "atlas_reconnect") == 0) {
+        if (!ctx_.masterManager) {
+            ok = false;
+        } else {
+            ctx_.masterManager->requestProvisioningBurst();
+            Serial.println("[HMI UART] atlas_reconnect — burst CONFIG pedido");
+            ok = true;
+        }
     } else {
         Serial.printf("[HMI UART] action desconocida: %s\n", action);
         ok = false;

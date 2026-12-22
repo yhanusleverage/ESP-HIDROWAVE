@@ -34,6 +34,38 @@
 
 namespace {
 
+#if RESOURCE_SERIAL_DEBUG
+void formatLocalDoseMask(const bool* states, char* out, size_t outLen) {
+    if (out == nullptr || outLen == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (states == nullptr) {
+        strncpy(out, "0", outLen - 1);
+        out[outLen - 1] = '\0';
+        return;
+    }
+
+    size_t used = 0;
+    bool any = false;
+    for (int i = 0; i < 8; i++) {
+        if (!states[i]) {
+            continue;
+        }
+        const int n = snprintf(out + used, outLen - used, "%sR%d", any ? "+" : "", i + 1);
+        if (n < 0 || static_cast<size_t>(n) >= (outLen - used)) {
+            break;
+        }
+        used += static_cast<size_t>(n);
+        any = true;
+    }
+    if (!any) {
+        strncpy(out, "0", outLen - 1);
+        out[outLen - 1] = '\0';
+    }
+}
+#endif
+
 bool isAutoDoseCycleBusy(const HydroControl& hc) {
     const char* ecState = hc.getEcOperationStateName();
     const char* phState = hc.getPhOperationStateName();
@@ -1795,6 +1827,14 @@ void HydroSystemCore::loop() {
             hydroControl.getDilutionPhaseName(),
             WiFi.status() == WL_CONNECTED,
             slavesOnline);
+        char doseMask[32];
+        formatLocalDoseMask(hydroControl.getRelayStates(), doseMask, sizeof(doseMask));
+        ResourceTelemetry::setHydroState(
+            doseMask,
+            hydroControl.getEcOperationStateName(),
+            hydroControl.getPhOperationStateName(),
+            relayCoordinator.isCirculationConfigured(),
+            relayCoordinator.isCirculationMixActiveForDosing());
         ResourceTelemetry::tick();
     }
 #endif
@@ -4042,6 +4082,7 @@ void HydroSystemCore::addCommandMapping(uint32_t espNowCommandId, int supabaseCo
     }
     
     if (xSemaphoreTake(mappingsMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em addCommandMapping()");
         return;
     }
@@ -4070,6 +4111,7 @@ int HydroSystemCore::findSupabaseCommandId(uint32_t espNowCommandId) {
     }
     
     if (xSemaphoreTake(mappingsMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em findSupabaseCommandId()");
         return 0;
     }

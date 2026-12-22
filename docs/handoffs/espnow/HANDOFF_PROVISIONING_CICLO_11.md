@@ -113,5 +113,6 @@ No debe aparecer `[PROV] STA suspend` tras boot normal.
 ## Relacionado
 
 - [ESPNOW_LOCK_WINDOW.md](ESPNOW_LOCK_WINDOW.md) — ventana 5s post-handshake
-- [HANDOFF_CHANNEL_SWITCH_URGENCIA.md](HANDOFF_CHANNEL_SWITCH_URGENCIA.md) — cambio canal router (futuro)
+- [HANDOFF_CANAL_CASOS_MASTER_SLAVE.md](HANDOFF_CANAL_CASOS_MASTER_SLAVE.md) — casos de canal y cambio de canal del router
+- [HANDOFF_CHANNEL_SWITCH_URGENCIA.md](HANDOFF_CHANNEL_SWITCH_URGENCIA.md) — antecedente 24 ago 2026
 - [HANDOFF_GERAL_SESSAO_22AGO2026.md](../HANDOFF_GERAL_SESSAO_22AGO2026.md)

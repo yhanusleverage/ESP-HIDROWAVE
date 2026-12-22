@@ -1,6 +1,6 @@
 # Handoff urgente — Canal ESP-NOW (aviso no canal velho)
 
-**Estado:** **não implementar agora.** Spec para quando for prioridade.  
+**Estado:** antecedente. El estado real del firmware y el diseño vigente están en [`HANDOFF_CANAL_CASOS_MASTER_SLAVE.md`](HANDOFF_CANAL_CASOS_MASTER_SLAVE.md).  
 **Repos:** [ESP-HIDROWAVE](../../../README.md) (Master) + `ESPNOW-SLAVE-TASK` (slave).  
 **Data:** 24 ago 2026.
 

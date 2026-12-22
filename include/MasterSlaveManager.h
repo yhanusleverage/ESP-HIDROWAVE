@@ -584,6 +584,12 @@ public:
      */
     void runProvisioningIfNeeded();
 
+    /**
+     * @brief Pedido HMI: un burst CONFIG igual al del arranque (canal 11, credenciales, canal op).
+     * Se ejecuta en la tarea ESP-NOW.
+     */
+    void requestProvisioningBurst();
+
     uint8_t getLastEspNowChannel() const { return lastEspNowChannel; }
     void saveEspNowLastChannel(uint8_t channel);
 
@@ -592,6 +598,8 @@ private:
     bool initialized;                  // Status de inicialização
     unsigned long espnowLockWindowUntil;
     uint8_t lastEspNowChannel;
+    volatile bool forceProvisioningBurst_;
+    bool runProvisioningBurstNow();
     
     // ✅ PROTEÇÃO MULTI-CORE: Mutex para proteger trustedSlaves
     SemaphoreHandle_t trustedSlavesMutex;  // Mutex para acesso thread-safe

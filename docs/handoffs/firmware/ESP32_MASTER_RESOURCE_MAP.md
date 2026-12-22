@@ -83,7 +83,7 @@ Si `rules_fire=0` y el relé cambia → no fue DE (UI/MQTT/manual).
 ### Fase A — Baseline idle (30–60 s)
 
 - Condiciones: WiFi OK, sin soplar, `dil=idle`, Auto EC/pH off.
-- Anotar: `heap`, `min`, `maxAlloc`, `loop/s`, `loop_hwm`, `espnow_hwm`, `wifi`, `mqtt`, `slaves`, `sslBusy`.
+- Anotar: `heap`, `min`, `maxAlloc`, `loop/s`, `loop_hwm`, `loop_now`, `espnow_hwm`, `wifi`, `mqtt`, `slaves`, `sslBusy`.
 - Criterio orientativo: `heap` ~estable (~90 KB), `min` no en espiral, `loop/s` ≥ ~15–20, `espnow_hwm` >> 0.
 
 ### Fase B — Carga HTTPS / SSL
@@ -123,7 +123,7 @@ Si `rules_fire=0` y el relé cambia → no fue DE (UI/MQTT/manual).
 ## Cómo leer `[RES]` (serial 115200)
 
 ```text
-[RES] up=120s heap=91234 min=70112 maxAlloc=65536 loop/s≈28 loop_hwm=1340 espnow_hwm=6000 wifi=1 mqtt=0 slaves=0 sslBusy=1 dil=idle
+[RES] up=120s heap=91234 min=70112 maxAlloc=65536 loop/s≈28 loop_hwm=1340 loop_now=4200 espnow_hwm=6000 wifi=1 mqtt=0 slaves=0 sslBusy=1 dil=idle dose=0 ec=idle ph=idle mtx=0 circ=1/1 rules_fire=0 rules_heap_sum=0 last_rule=- d_last=0
 ```
 
 | Campo | Significado |
@@ -133,13 +133,19 @@ Si `rules_fire=0` y el relé cambia → no fue DE (UI/MQTT/manual).
 | `min` | `ESP.getMinFreeHeap()` (mínimo histórico desde boot) |
 | `maxAlloc` | bloque contiguo máximo (`getMaxAllocHeap`) |
 | `loop/s` | iteraciones de `HydroSystemCore::loop` en la ventana |
-| `loop_hwm` | stack HWM del task que llama (words libres) |
-| `espnow_hwm` | HWM de `ESPNowTask` (words) |
+| `loop_hwm` | mínimo histórico de pila libre de `loopTask` (bytes). Solo baja. |
+| `loop_now` | pila libre de `loopTask` en el momento del log (bytes). Sube y baja. |
+| `espnow_hwm` | HWM de `ESPNowTask` (bytes libres) |
 | `wifi` | `1` si `WL_CONNECTED` |
 | `mqtt` | `1` si MQTT conectado |
 | `slaves` | `getOnlineSlaveCount()` |
 | `sslBusy` | `1` si hot path SSL/ACK ocupado |
 | `dil` | `idle` / `drain` / `fill` / `recirc` |
+| `dose` | Relés locales PCF2 ON, 1-based: `0` o `R1+R3`. Observa una bomba trabada; el corte de seguridad sigue siendo un deadline independiente. |
+| `ec` | Estado Auto EC: `idle` / `dosing` / `recirculating` / `ec_check_pending` / dilución |
+| `ph` | Estado Auto pH: `idle` / `dosing` / `recirculating` / `ph_check_pending` |
+| `mtx` | Timeouts de mutex en la ventana de 10 s (cuenta aunque el serial suprima el log) |
+| `circ` | `typed/mixOk`, mismo par que MQTT `circ=1/1` |
 
 ---
 

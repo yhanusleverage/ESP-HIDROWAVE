@@ -1,4 +1,5 @@
 #include "MasterSlaveManager.h"
+#include "ResourceTelemetry.h"
 #include "EspNowChannelPolicy.h"
 #include "PreferencesManager.h"
 #include "Config.h"
@@ -29,7 +30,7 @@ static String resolveSlaveEspAction(const String& action, const String& commandM
 
 MasterSlaveManager::MasterSlaveManager(ESPNowController* espNowController) 
     : espNowController(espNowController), initialized(false),
-      espnowLockWindowUntil(0), lastEspNowChannel(0),
+      espnowLockWindowUntil(0), lastEspNowChannel(0), forceProvisioningBurst_(false),
       totalPingsReceived(0), totalPongsSent(0), totalAcksSent(0), 
       totalAcksReceived(0), totalErrors(0), commandIdCounter(0),
       processingStatusResponse(false), lastEspNowSendAt_(0) {
@@ -294,6 +295,7 @@ bool MasterSlaveManager::addTrustedSlave(const uint8_t* macAddress, const String
     
     // ✅ PROTEÇÃO MULTI-CORE: Lock mutex antes de modificar
     if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em addTrustedSlave()");
         return false;
     }
@@ -403,6 +405,7 @@ bool MasterSlaveManager::removeTrustedSlave(const uint8_t* macAddress) {
     
     // ✅ PROTEÇÃO MULTI-CORE: Lock mutex antes de modificar
     if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em removeTrustedSlave()");
         return false;
     }
@@ -538,6 +541,34 @@ void MasterSlaveManager::saveEspNowLastChannel(uint8_t channel) {
     EspNowChannelPolicy::saveLastChannelToNvs(channel);
 }
 
+bool MasterSlaveManager::runProvisioningBurstNow() {
+    String ssid;
+    String password;
+    uint8_t storedChannel = 0;
+    if (!EspNowChannelPolicy::loadWifiCredentialsForProvisioning(ssid, password, storedChannel)) {
+        Serial.println("[PROV] sin credenciales WiFi — burst omitido");
+        return false;
+    }
+
+    uint8_t opChannel = ESPNOW_CHANNEL;
+    if (WiFi.isConnected()) {
+        opChannel = WiFi.channel();
+    } else if (storedChannel >= 1 && storedChannel <= 13 &&
+               storedChannel != ESPNOW_CONFIG_CHANNEL) {
+        opChannel = storedChannel;
+    }
+
+    EspNowChannelPolicy::runProvisioningBurst(espNowController, this, ssid, password, opChannel);
+    if (WiFi.isConnected()) {
+        saveEspNowLastChannel(opChannel);
+    }
+    return true;
+}
+
+void MasterSlaveManager::requestProvisioningBurst() {
+    forceProvisioningBurst_ = true;
+}
+
 void MasterSlaveManager::runProvisioningIfNeeded() {
 #if !ENABLE_ESPNOW || !ESPNOW_PROVISIONING_ENABLED
     return;
@@ -546,6 +577,14 @@ void MasterSlaveManager::runProvisioningIfNeeded() {
         return;
     }
     if (EspNowChannelPolicy::isProvisioningStaSuspendActive()) {
+        return;
+    }
+
+    if (forceProvisioningBurst_) {
+        forceProvisioningBurst_ = false;
+        Serial.println("[PROV] HMI reconnect — burst CONFIG");
+        ESPNowController::clearWifiCredentialsAckLatched();
+        runProvisioningBurstNow();
         return;
     }
 
@@ -590,25 +629,7 @@ void MasterSlaveManager::runProvisioningIfNeeded() {
     }
     lastBurstMs = now;
 
-    String ssid;
-    String password;
-    uint8_t storedChannel = 0;
-    if (!EspNowChannelPolicy::loadWifiCredentialsForProvisioning(ssid, password, storedChannel)) {
-        return;
-    }
-
-    uint8_t opChannel = ESPNOW_CHANNEL;
-    if (WiFi.isConnected()) {
-        opChannel = WiFi.channel();
-    } else if (storedChannel >= 1 && storedChannel <= 13 &&
-               storedChannel != ESPNOW_CONFIG_CHANNEL) {
-        opChannel = storedChannel;
-    }
-
-    EspNowChannelPolicy::runProvisioningBurst(espNowController, this, ssid, password, opChannel);
-    if (WiFi.isConnected()) {
-        saveEspNowLastChannel(opChannel);
-    }
+    runProvisioningBurstNow();
 }
 
 bool MasterSlaveManager::forEachTrustedSlave(const std::function<void(const TrustedSlave&)>& visitor) {
@@ -637,6 +658,7 @@ std::vector<TrustedSlave> MasterSlaveManager::getOnlineSlaves() {
         xSemaphoreGive(trustedSlavesMutex);  // Liberar mutex
         return onlineSlaves;
     } else {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em getOnlineSlaves()");
         return std::vector<TrustedSlave>();  // Retornar vazio se timeout
     }
@@ -649,6 +671,7 @@ int MasterSlaveManager::getTrustedSlaveCount() {
         xSemaphoreGive(trustedSlavesMutex);  // Liberar mutex
         return count;
     } else {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em getTrustedSlaveCount()");
         return 0;  // Retornar 0 se timeout
     }
@@ -666,6 +689,7 @@ int MasterSlaveManager::getOnlineSlaveCount() {
         xSemaphoreGive(trustedSlavesMutex);  // Liberar mutex
         return count;
     } else {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em getOnlineSlaveCount()");
         return 0;  // Retornar 0 se timeout
     }
@@ -1156,6 +1180,7 @@ void MasterSlaveManager::logSlaveLink(const char* event, const uint8_t* mac, lon
 
     // mutex_timeout é frequente sob carga (getAllTrustedSlaves copia) — não spammar serial
     if (strcmp(event, "mutex_timeout") == 0) {
+        ResourceTelemetry::noteMutexTimeout();
         static unsigned long lastMutexTimeoutLogMs = 0;
         static uint32_t suppressedMutexTimeouts = 0;
         const unsigned long now = millis();
@@ -1336,6 +1361,7 @@ void MasterSlaveManager::processPingReceived(const uint8_t* senderMac, uint32_t 
     
     // ✅ PROTEÇÃO MULTI-CORE: Lock mutex antes de verificar/adicionar
     if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em processPingReceived()");
         return;
     }
@@ -1352,6 +1378,7 @@ void MasterSlaveManager::processPingReceived(const uint8_t* senderMac, uint32_t 
         
         // Tomar mutex de novo para buscar
         if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            ResourceTelemetry::noteMutexTimeout();
             Serial.println("⚠️ Timeout ao obter mutex após addTrustedSlave()");
             return;
         }
@@ -1370,6 +1397,7 @@ void MasterSlaveManager::processPingReceived(const uint8_t* senderMac, uint32_t 
             Serial.println("==================================================\n");
             
             if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+                ResourceTelemetry::noteMutexTimeout();
                 Serial.println("⚠️ Timeout ao obter mutex após handshake em processPingReceived()");
                 return;
             }
@@ -1390,6 +1418,7 @@ void MasterSlaveManager::processPingReceived(const uint8_t* senderMac, uint32_t 
             }
 
             if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+                ResourceTelemetry::noteMutexTimeout();
                 Serial.println("⚠️ Timeout ao obter mutex após handshake em processPingReceived()");
                 return;
             }
@@ -1633,6 +1662,7 @@ void MasterSlaveManager::processDeviceInfoReceived(const uint8_t* senderMac, con
     
     // ✅ PROTEÇÃO MULTI-CORE: Lock mutex antes de verificar/adicionar
     if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em processDeviceInfoReceived()");
         return;
     }
@@ -1654,6 +1684,7 @@ void MasterSlaveManager::processDeviceInfoReceived(const uint8_t* senderMac, con
                 slave = findTrustedSlaveUnsafe(senderMac);
                 Serial.println("✅ Slave adicionado à lista confiável!");
             } else {
+                ResourceTelemetry::noteMutexTimeout();
                 Serial.println("⚠️ Timeout ao obter mutex após addTrustedSlave()");
                 return;
             }
@@ -1732,6 +1763,7 @@ void MasterSlaveManager::processRelayStatusReceived(const uint8_t* senderMac, in
     
     // ✅ PROTEÇÃO MULTI-CORE: Lock mutex antes de modificar
     if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em processRelayStatusReceived()");
         return;
     }
@@ -1809,6 +1841,7 @@ void MasterSlaveManager::processRelayStatusReceived(const uint8_t* senderMac, in
 void MasterSlaveManager::updateTrustedSlave(const uint8_t* macAddress, const String& deviceName, const String& deviceType, SlaveStatus status) {
     // ✅ PROTEÇÃO MULTI-CORE: Lock mutex antes de modificar
     if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em updateTrustedSlave()");
         return;
     }
@@ -2040,6 +2073,7 @@ void MasterSlaveManager::printTrustedSlaves() {
 
 void MasterSlaveManager::cleanupOfflineSlaves() {
     if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em cleanupOfflineSlaves()");
         return;
     }
@@ -2995,6 +3029,7 @@ bool MasterSlaveManager::saveSlaveRelayStatesToNVS() {
     
     // ✅ Proteger acesso com mutex
     if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em saveSlaveRelayStatesToNVS()");
         return false;
     }
@@ -3092,6 +3127,7 @@ bool MasterSlaveManager::loadSlaveRelayStatesFromNVS() {
     
     // ✅ Proteger acesso com mutex
     if (xSemaphoreTake(trustedSlavesMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ResourceTelemetry::noteMutexTimeout();
         Serial.println("⚠️ Timeout ao obter mutex em loadSlaveRelayStatesFromNVS()");
         return false;
     }
