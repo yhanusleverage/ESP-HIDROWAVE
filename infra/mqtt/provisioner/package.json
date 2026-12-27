@@ -1,0 +1,17 @@
+{
+  "name": "hidrowave-mqtt-provisioner",
+  "version": "1.0.0",
+  "description": "Alta idempotente de user/ACL Mosquitto por Master",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node test-provision.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7"
+  }
+}

@@ -13,6 +13,7 @@
 #include <ArduinoJson.h>
 #if ENABLE_MQTT
 #include "MqttClient.h"
+#include "MqttProvision.h"
 #endif
 #include "TelemetrySerial.h"
 #include "MqttCommandParser.h"
@@ -999,6 +1000,13 @@ bool HydroSystemCore::begin() {
         Serial.println("🆔 Iniciando auto-registro...");
         if (supabase.autoRegisterDevice("ESP32 Hidropônico", "Sistema Principal")) {
             Serial.println("✅ Dispositivo registrado automaticamente");
+#if ENABLE_MQTT
+            if (provisionMqttBrokerAccess()) {
+                Serial.println("✅ MQTT provisionado no broker");
+            } else {
+                Serial.println("⚠️ MQTT provision falhou — CONNECT pode ser recusado");
+            }
+#endif
         } else {
             Serial.println("⚠️ Auto-registro falhou, mas continuando...");
         }

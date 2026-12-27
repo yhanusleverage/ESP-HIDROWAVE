@@ -1,0 +1,16 @@
+[Unit]
+Description=HIDROWAVE MQTT user/ACL provisioner
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/hidrowave-mqtt-provisioner
+EnvironmentFile=/opt/hidrowave-mqtt-provisioner/.env
+ExecStart=/usr/bin/node /opt/hidrowave-mqtt-provisioner/index.js
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

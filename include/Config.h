@@ -37,6 +37,9 @@
 #ifndef MQTT_PASS
 #define MQTT_PASS ""
 #endif
+#ifndef HIDROWAVE_API_URL
+#define HIDROWAVE_API_URL ""
+#endif
 #ifndef MQTT_TELEMETRY_INTERVAL_MS
 #define MQTT_TELEMETRY_INTERVAL_MS 30000UL
 #endif
