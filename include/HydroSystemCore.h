@@ -271,6 +271,10 @@ private:
     unsigned long lastRuleExecutedMirrorMs;
     bool mqttEcConfigReceived;
     bool mqttPhConfigReceived;
+    bool mqttProvisionPending;
+    unsigned long lastMqttProvisionRetryMs;
+    uint8_t mqttProvisionRetryCount;
+    void maybeRetryMqttProvision(unsigned long now);
     bool isMqttCommandPathStable() const;
     static void onRuleExecutedMirrorStatic(const RuleExecutedMirrorEvent& event, void* userData);
     void mirrorRuleExecuted(const RuleExecutedMirrorEvent& event);
@@ -533,6 +537,7 @@ private:
     // ✅ Método privado para registrar endpoints do WebServer
     void tryRegisterEndpoints();  // Tenta registrar endpoints se webServerTask estiver disponível
     void wireMasterManagerIntegration();
+    void connectCloudAndProvisionMqtt();
     
     // Utilities
     bool hasEnoughMemoryForHTTPS();

@@ -79,6 +79,18 @@ SupabaseClient::~SupabaseClient() {
     cleanupMutexes();
 }
 
+bool SupabaseClient::ensureSecureClient() {
+    if (secureClient != nullptr) {
+        return true;
+    }
+    secureClient = new WiFiClientSecure();
+    if (secureClient == nullptr) {
+        return false;
+    }
+    secureClient->setInsecure();
+    return true;
+}
+
 bool SupabaseClient::begin(const String& url, const String& key) {
     baseUrl = url;
     apiKey = key;
@@ -102,20 +114,14 @@ bool SupabaseClient::begin(const String& url, const String& key) {
         Serial.println("⚠️ [SUPABASE] Object Pool Manager não inicializado");
         Serial.println("   Tentando usar modo legacy (pode causar problemas de memória)");
         // ✅ FALLBACK: Usar modo antigo se pool não disponível
-        if (secureClient != nullptr) {
-            delete secureClient;
+        if (!ensureSecureClient()) {
+            setError("Falha ao criar cliente SSL");
+            cleanupMutexes();
+            return false;
         }
-        secureClient = new WiFiClientSecure();
-        secureClient->setInsecure();
         http.begin(*secureClient, baseUrl + "/rest/v1/");
     } else {
-        // ✅ CORREÇÃO: Manter secureClient de fallback incluso quando pool está disponível
-        // Isso permite que métodos como testConnection(), checkForCommands(), etc. funcionem
-        if (secureClient == nullptr) {
-            secureClient = new WiFiClientSecure();
-            secureClient->setInsecure();
-        }
-        Serial.println("✅ [SUPABASE] Usando Object Pool para conexões SSL (com fallback)");
+        Serial.println("✅ [SUPABASE] Usando Object Pool para conexões SSL");
     }
     
     http.setUserAgent("ESP32-Hydro/2.1.0");
@@ -193,7 +199,7 @@ bool SupabaseClient::makeRequest(const String& method, const String& endpoint, c
     
     // ✅ FALLBACK: Usar modo antigo se pool não disponível
     if (!usePool) {
-        if (secureClient == nullptr) {
+        if (!ensureSecureClient()) {
             setError("Cliente SSL não inicializado");
             if (requestMutex != nullptr) {
                 xSemaphoreGive(requestMutex);  // ✅ Liberar mutex
@@ -568,7 +574,7 @@ bool SupabaseClient::updateDeviceStatus(const DeviceStatusData& status) {
     }
     
     if (!usePool) {
-        if (secureClient == nullptr) {
+        if (!ensureSecureClient()) {
             setError("Cliente SSL não inicializado e pool não disponível");
             return false;
         }
@@ -800,7 +806,7 @@ bool SupabaseClient::checkForCommands(RelayCommand* commands, int maxCommands, i
     
     // ✅ FALLBACK: Usar modo antigo se pool não disponível
     if (!usePool) {
-        if (secureClient == nullptr) {
+        if (!ensureSecureClient()) {
             setError("Cliente SSL não inicializado e pool não disponível");
             return false;
         }
@@ -1109,7 +1115,7 @@ bool SupabaseClient::checkForCommands(RelayCommand* commands, int maxCommands, i
 // ✅ NOVO: Buscar comandos Master usando RPC atômica
 #if !COMMAND_POLL_HTTPS_DISABLED
 bool SupabaseClient::checkForMasterCommands(RelayCommand* commands, int maxCommands, int& commandCount) {
-    if (secureClient == nullptr) {
+    if (!ensureSecureClient()) {
         setError("Cliente SSL não inicializado");
         return false;
     }
@@ -1172,7 +1178,7 @@ bool SupabaseClient::checkForMasterCommands(RelayCommand* commands, int maxComma
     }
     
     if (!usePool) {
-        if (secureClient == nullptr) {
+        if (!ensureSecureClient()) {
             setError("Cliente SSL não inicializado e pool não disponível");
             if (commandCheckMutex != nullptr) {
                 xSemaphoreGive(commandCheckMutex);
@@ -1574,7 +1580,7 @@ bool SupabaseClient::checkForMasterCommands(RelayCommand* commands, int maxComma
 // ✅ NOVO: Buscar comandos Slave usando RPC atômica
 #if !COMMAND_POLL_HTTPS_DISABLED
 bool SupabaseClient::checkForSlaveCommands(RelayCommand* commands, int maxCommands, int& commandCount) {
-    if (secureClient == nullptr) {
+    if (!ensureSecureClient()) {
         setError("Cliente SSL não inicializado");
         return false;
     }
@@ -1635,7 +1641,7 @@ bool SupabaseClient::checkForSlaveCommands(RelayCommand* commands, int maxComman
     }
     
     if (!usePool) {
-        if (secureClient == nullptr) {
+        if (!ensureSecureClient()) {
             setError("Cliente SSL não inicializado e pool não disponível");
             if (commandCheckMutex != nullptr) {
                 xSemaphoreGive(commandCheckMutex);
@@ -2047,7 +2053,7 @@ bool SupabaseClient::checkForSlaveCommands(RelayCommand* commands, int maxComman
 #if !COMMAND_POLL_HTTPS_DISABLED
 bool SupabaseClient::markCommandSent(int commandId, bool isSlave) {
     (void)isSlave;
-    if (secureClient == nullptr) {
+    if (!ensureSecureClient()) {
         setError("Cliente SSL não inicializado");
         return false;
     }
@@ -2079,7 +2085,7 @@ bool SupabaseClient::markCommandSent(int commandId, bool isSlave) {
 
 bool SupabaseClient::markCommandCompleted(int commandId, bool currentState, bool isSlave) {
     (void)isSlave;
-    if (secureClient == nullptr) {
+    if (!ensureSecureClient()) {
         setError("Cliente SSL não inicializado");
         return false;
     }
@@ -2143,7 +2149,7 @@ bool SupabaseClient::markCommandCompleted(int commandId, bool currentState, bool
 bool SupabaseClient::completeRelayCommand(int commandId, bool currentState,
                                           const String& slaveMac,
                                           const bool* relayStates, uint8_t numRelays) {
-    if (secureClient == nullptr) {
+    if (!ensureSecureClient()) {
         setError("Cliente SSL não inicializado");
         return false;
     }
@@ -2200,7 +2206,7 @@ bool SupabaseClient::completeRelayCommand(int commandId, bool currentState,
 
 bool SupabaseClient::markCommandFailed(int commandId, const String& errorMessage, bool isSlave) {
     (void)isSlave;
-    if (secureClient == nullptr) {
+    if (!ensureSecureClient()) {
         setError("Cliente SSL não inicializado");
         return false;
     }
@@ -2257,7 +2263,7 @@ bool SupabaseClient::testConnection() {
             usingPool = true;
         } else {
             // Pool esgotado, usar fallback
-            if (secureClient == nullptr) {
+            if (!ensureSecureClient()) {
                 setError("Cliente SSL não inicializado e pool esgotado");
                 return false;
             }
@@ -2265,7 +2271,7 @@ bool SupabaseClient::testConnection() {
         }
     } else {
         // Modo legacy
-        if (secureClient == nullptr) {
+        if (!ensureSecureClient()) {
             setError("Cliente SSL não inicializado");
             return false;
         }
@@ -2404,7 +2410,7 @@ bool SupabaseClient::autoRegisterDevice(const String& deviceName, const String& 
     // Buscar email atual no Supabase
     String checkUrl = baseUrl + "/rest/v1/" + String(SUPABASE_STATUS_TABLE) + "?device_id=eq." + deviceId + "&select=user_email";
     HTTPClient checkHttp;
-    if (checkHttp.begin(*secureClient, checkUrl)) {
+    if (ensureSecureClient() && checkHttp.begin(*secureClient, checkUrl)) {
         checkHttp.addHeader("apikey", apiKey);
         checkHttp.addHeader("Authorization", "Bearer " + apiKey);
         checkHttp.addHeader("Accept", "application/json");
@@ -2484,7 +2490,7 @@ bool SupabaseClient::autoRegisterDevice(const String& deviceName, const String& 
     serializeJson(patchDoc, patchPayload);
     
     // ✅ Usar secureClient para mantener conexión SSL
-    if (secureClient == nullptr) {
+    if (!ensureSecureClient()) {
         setError("Cliente SSL não inicializado");
         return false;
     }
@@ -2588,7 +2594,7 @@ bool SupabaseClient::updateSlaveRelayState(const String& masterDeviceId, const S
         return false;
     }
     
-    if (secureClient == nullptr) {
+    if (!ensureSecureClient()) {
         Serial.println("❌ [RELAY_SLAVES] Cliente SSL não inicializado");
         setError("Cliente SSL não inicializado");
         return false;
@@ -2666,7 +2672,7 @@ bool SupabaseClient::updateSlaveRelayState(const String& masterDeviceId, const S
 bool SupabaseClient::updateSlaveRelayStateLegacy(const String& masterDeviceId, const String& slaveMacAddress, 
                                                  const String& slaveDeviceId, int relayNumber, 
                                                  bool state, bool hasTimer, int remainingTime) {
-    if (!isReady() || secureClient == nullptr) {
+    if (!isReady() || !ensureSecureClient()) {
         return false;
     }
     
@@ -2734,7 +2740,7 @@ bool SupabaseClient::updateRelayMaster(const String& deviceId, bool* relayStates
         return false;
     }
     
-    if (secureClient == nullptr) {
+    if (!ensureSecureClient()) {
         setError("Cliente SSL não inicializado");
         if (requestMutex != nullptr) {
             xSemaphoreGive(requestMutex);
@@ -3043,7 +3049,7 @@ bool SupabaseClient::updateRelayMaster(const String& deviceId, bool* relayStates
 bool SupabaseClient::ensureDeviceStatusEntry(const String& deviceId, const String& macAddress,
                                              const String& userEmail, const String& deviceName,
                                              const String& deviceType) {
-    if (!isReady() || secureClient == nullptr || userEmail.length() == 0) {
+    if (!isReady() || !ensureSecureClient() || userEmail.length() == 0) {
         return false;
     }
 
@@ -3124,7 +3130,7 @@ bool SupabaseClient::isRequestInProgress() {
 
 bool SupabaseClient::patchSlaveDeviceStatusHeartbeat(const String& deviceId, const String& macAddress,
                                                      const String& userEmail) {
-    if (!isReady() || secureClient == nullptr || userEmail.length() == 0) {
+    if (!isReady() || !ensureSecureClient() || userEmail.length() == 0) {
         return false;
     }
 
@@ -3189,7 +3195,7 @@ bool SupabaseClient::updateRelaySlaves(const String& slaveDeviceId, const String
         return false;
     }
     
-    if (secureClient == nullptr) {
+    if (!ensureSecureClient()) {
         setError("Cliente SSL não inicializado");
         if (requestMutex != nullptr) {
             xSemaphoreGive(requestMutex);
@@ -3580,7 +3586,7 @@ bool SupabaseClient::getECConfigFromSupabase(ECConfig& config) {
     }
     
     if (!usePool) {
-        if (secureClient == nullptr) {
+        if (!ensureSecureClient()) {
             setError("Cliente SSL não inicializado e pool não disponível");
             if (commandCheckMutex != nullptr) {
                 xSemaphoreGive(commandCheckMutex);
@@ -4096,7 +4102,7 @@ bool SupabaseClient::updateEcOperationState(const String& deviceId, const String
     String patchUrl = baseUrl + "/rest/v1/relay_master?device_id=eq." + deviceId;
     bool ok = false;
 
-    if (secureClient != nullptr && http.begin(*secureClient, patchUrl)) {
+    if (ensureSecureClient() && http.begin(*secureClient, patchUrl)) {
         http.addHeader("apikey", apiKey);
         http.addHeader("Authorization", buildAuthHeader());
         http.addHeader("Content-Type", "application/json");
@@ -4142,7 +4148,7 @@ bool SupabaseClient::updatePhOperationState(const String& deviceId, const String
     String patchUrl = baseUrl + "/rest/v1/relay_master?device_id=eq." + deviceId;
     bool ok = false;
 
-    if (secureClient != nullptr && http.begin(*secureClient, patchUrl)) {
+    if (ensureSecureClient() && http.begin(*secureClient, patchUrl)) {
         http.addHeader("apikey", apiKey);
         http.addHeader("Authorization", buildAuthHeader());
         http.addHeader("Content-Type", "application/json");
@@ -4172,7 +4178,7 @@ bool SupabaseClient::patchBootInterrupted(const String& deviceId, bool interrupt
     serializeJson(doc, payload);
 
     String masterUrl = baseUrl + "/rest/v1/relay_master?device_id=eq." + deviceId;
-    if (secureClient == nullptr || !http.begin(*secureClient, masterUrl)) {
+    if (!ensureSecureClient() || !http.begin(*secureClient, masterUrl)) {
         return false;
     }
     http.addHeader("apikey", apiKey);
@@ -4201,7 +4207,7 @@ bool SupabaseClient::getPHConfigFromSupabase(PHConfig& config) {
     bool ok = false;
     String response;
 
-    if (secureClient != nullptr && http.begin(*secureClient, fullUrl)) {
+    if (ensureSecureClient() && http.begin(*secureClient, fullUrl)) {
         http.addHeader("apikey", apiKey);
         http.addHeader("Authorization", buildAuthHeader());
         http.addHeader("Accept", "application/json");
@@ -4403,7 +4409,7 @@ bool SupabaseClient::patchPhConfigGains(const String& deviceId, float kAcid, flo
     String patchUrl = baseUrl + "/rest/v1/ph_config_view?device_id=eq." + deviceId;
     bool patchOk = false;
 
-    if (secureClient != nullptr && http.begin(*secureClient, patchUrl)) {
+    if (ensureSecureClient() && http.begin(*secureClient, patchUrl)) {
         http.addHeader("apikey", apiKey);
         http.addHeader("Authorization", buildAuthHeader());
         http.addHeader("Content-Type", "application/json");
@@ -4441,7 +4447,7 @@ bool SupabaseClient::patchEcConfigGain(const String& deviceId, float kValue) {
     String patchUrl = baseUrl + "/rest/v1/ec_config_view?device_id=eq." + deviceId;
     bool patchOk = false;
 
-    if (secureClient != nullptr && http.begin(*secureClient, patchUrl)) {
+    if (ensureSecureClient() && http.begin(*secureClient, patchUrl)) {
         http.addHeader("apikey", apiKey);
         http.addHeader("Authorization", buildAuthHeader());
         http.addHeader("Content-Type", "application/json");
@@ -4489,7 +4495,7 @@ bool SupabaseClient::patchEcConfigNutrients(const String& deviceId, const String
     String patchUrl = baseUrl + "/rest/v1/ec_config_view?device_id=eq." + deviceId;
     bool patchOk = false;
 
-    if (secureClient != nullptr && http.begin(*secureClient, patchUrl)) {
+    if (ensureSecureClient() && http.begin(*secureClient, patchUrl)) {
         http.addHeader("apikey", apiKey);
         http.addHeader("Authorization", buildAuthHeader());
         http.addHeader("Content-Type", "application/json");
@@ -4531,7 +4537,7 @@ bool SupabaseClient::patchPhConfigFlowRates(const String& deviceId, float flowUp
     String patchUrl = baseUrl + "/rest/v1/ph_config_view?device_id=eq." + deviceId;
     bool patchOk = false;
 
-    if (secureClient != nullptr && http.begin(*secureClient, patchUrl)) {
+    if (ensureSecureClient() && http.begin(*secureClient, patchUrl)) {
         http.addHeader("apikey", apiKey);
         http.addHeader("Authorization", buildAuthHeader());
         http.addHeader("Content-Type", "application/json");

@@ -771,6 +771,9 @@ HydroSystemCore::HydroSystemCore(WebServerTask* webTask, ESPNowController* espNo
     lastRuleExecutedMirrorMs(0),
     mqttEcConfigReceived(false),
     mqttPhConfigReceived(false),
+    mqttProvisionPending(false),
+    lastMqttProvisionRetryMs(0),
+    mqttProvisionRetryCount(0),
 #endif
     decisionEngine(),
     decisionIntegration(&decisionEngine, &hydroControl, &supabase, masterMgr),
@@ -932,6 +935,42 @@ HydroSystemCore::~HydroSystemCore() {
     end();
 }
 
+void HydroSystemCore::connectCloudAndProvisionMqtt() {
+    Serial.println("☁️ Conectando ao Supabase...");
+    Serial.printf("[BOOT] heap=%u maxAlloc=%u antes de cloud\n",
+                  ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    if (supabase.begin(SUPABASE_URL, SUPABASE_ANON_KEY)) {
+        Serial.println("✅ Supabase conectado");
+        supabaseConnected = true;
+
+        testSupabaseConnection();
+
+        Serial.println("🆔 Iniciando auto-registro...");
+        if (supabase.autoRegisterDevice("ESP32 Hidropônico", "Sistema Principal")) {
+            Serial.println("✅ Dispositivo registrado automaticamente");
+#if ENABLE_MQTT
+            delay(250);
+            Serial.printf("[BOOT] heap=%u maxAlloc=%u antes de MQTT-PROV\n",
+                          ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+            if (provisionMqttBrokerAccess()) {
+                Serial.println("✅ MQTT provisionado no broker");
+                mqttProvisionPending = false;
+            } else {
+                Serial.println("⚠️ MQTT provision falhou — reintento diferido");
+                mqttProvisionPending = true;
+                lastMqttProvisionRetryMs = millis();
+                mqttProvisionRetryCount = 0;
+            }
+#endif
+        } else {
+            Serial.println("⚠️ Auto-registro falhou, mas continuando...");
+        }
+    } else {
+        Serial.println("❌ Erro ao conectar Supabase - Sistema continuará sem cloud");
+        supabaseConnected = false;
+    }
+}
+
 // ===== CONTROLE DO SISTEMA =====
 bool HydroSystemCore::begin() {
     Serial.println("🌱 Inicializando HydroSystemCore...");
@@ -956,6 +995,9 @@ bool HydroSystemCore::begin() {
     if (pendingAckMutex == nullptr) {
         pendingAckMutex = xSemaphoreCreateMutex();
     }
+
+    // Cloud y alta MQTT antes de hydro/reglas: TLS necesita bloque contiguo alto.
+    connectCloudAndProvisionMqtt();
     
     // ===== INICIALIZAR SISTEMA HIDROPÔNICO =====
     Serial.println("🔧 Inicializando controle hidropônico...");
@@ -986,36 +1028,9 @@ bool HydroSystemCore::begin() {
     relayCoordinator.begin(&hydroControl, masterManager);
     wireRelayCoordinatorPolicyCallbacks();
     initDecisionEngine();
-    
-    // ===== CONECTAR SUPABASE =====
-    Serial.println("☁️ Conectando ao Supabase...");
-    if (supabase.begin(SUPABASE_URL, SUPABASE_ANON_KEY)) {
-        Serial.println("✅ Supabase conectado");
-        supabaseConnected = true;
-        
-        // Testar conexão inicial
-        testSupabaseConnection();
-        
-        // ===== AUTO-REGISTRO DO DISPOSITIVO =====
-        Serial.println("🆔 Iniciando auto-registro...");
-        if (supabase.autoRegisterDevice("ESP32 Hidropônico", "Sistema Principal")) {
-            Serial.println("✅ Dispositivo registrado automaticamente");
-#if ENABLE_MQTT
-            if (provisionMqttBrokerAccess()) {
-                Serial.println("✅ MQTT provisionado no broker");
-            } else {
-                Serial.println("⚠️ MQTT provision falhou — CONNECT pode ser recusado");
-            }
-#endif
-        } else {
-            Serial.println("⚠️ Auto-registro falhou, mas continuando...");
-        }
-        
-        // ✅ CONFIGURAR CALLBACK PARA SUPABASE EN MASTERSLAVEMANAGER
+
+    if (supabaseConnected) {
         wireMasterManagerIntegration();
-    } else {
-        Serial.println("❌ Erro ao conectar Supabase - Sistema continuará sem cloud");
-        supabaseConnected = false;
     }
 
     // ACK cloud via MQTT mesmo se HTTPS/Supabase falhou no boot
@@ -1477,6 +1492,7 @@ void HydroSystemCore::loop() {
     
 #if ENABLE_MQTT
     mqttClient.loop();
+    maybeRetryMqttProvision(now);
     if (mqttClient.isConnected()) {
         if (mqttConnectedSinceMs == 0) {
             mqttConnectedSinceMs = now;
@@ -2614,6 +2630,48 @@ void HydroSystemCore::maybePublishMqttLevelsOnChange() {
     }
 
     publishMqttLevels();
+#endif
+}
+
+void HydroSystemCore::maybeRetryMqttProvision(unsigned long now) {
+#if ENABLE_MQTT
+    if (!mqttProvisionPending) {
+        return;
+    }
+    if (mqttProvisionRetryCount >= 8) {
+        mqttProvisionPending = false;
+        Serial.println("[MQTT-PROV] reintentos agotados");
+        return;
+    }
+    if (now - lastMqttProvisionRetryMs < 20000UL) {
+        return;
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+        return;
+    }
+    if (isAutoDoseCycleBusy(hydroControl) || isSslHotPathBusy()) {
+        return;
+    }
+
+    lastMqttProvisionRetryMs = now;
+    mqttProvisionRetryCount++;
+    Serial.printf("[MQTT-PROV] reintento diferido %u/8\n", mqttProvisionRetryCount);
+    if (!provisionMqttBrokerAccessOnce()) {
+        return;
+    }
+
+    mqttProvisionPending = false;
+    Serial.println("✅ MQTT provisionado no broker");
+    if (!mqttClient.isConnected()) {
+        mqttClient.setIncomingHandler(&HydroSystemCore::mqttIncomingReceived, this);
+        if (mqttClient.begin(getDeviceID())) {
+            Serial.println("✅ MQTT client inicializado tras provision diferido");
+            publishMqttHeartbeat();
+            lastMqttHeartbeatSend = millis();
+        }
+    }
+#else
+    (void)now;
 #endif
 }
 

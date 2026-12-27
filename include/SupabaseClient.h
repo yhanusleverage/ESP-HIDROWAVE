@@ -135,7 +135,8 @@ struct PHConfig {
 class SupabaseClient {
 private:
     HTTPClient http;
-    WiFiClientSecure* secureClient;  // ✅ Cliente SSL persistente para todas las conexiones
+    WiFiClientSecure* secureClient;  // Fallback SSL; se crea solo si el pool no está disponible
+    bool ensureSecureClient();
     String baseUrl;
     String apiKey;
     bool isConnected;
