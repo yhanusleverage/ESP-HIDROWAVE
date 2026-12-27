@@ -819,8 +819,8 @@ void HydroControl::updateSensors() {
             const float ecReading = ecSensor->readEC();
             const uint16_t ecRaw = ecSensor->lastRawEc();
             bool windowEcValid = false;
-            // Lectura Modbus válida aunque la sonda esté al aire (~15 µS/cm).
-            // El dosaje Auto EC sigue exigiendo isValidEcMicroSiemens (100–10000).
+            // Lectura Modbus válida en 0–10000, también por debajo de 100.
+            // Auto EC usa esa misma ventana: 97 µS/cm puede dosificar.
             if (isfinite(ecReading) && ecReading >= MIN_EC && ecReading <= MAX_EC) {
                 ec = ecReading;
                 ecValid = true;
@@ -1060,7 +1060,7 @@ void HydroControl::updateSensorData(float temp, float humidity, float ph, float 
     temperature = temp;
     pH = ph;
     ec = ecUsCm;
-    ecValid = isfinite(ecUsCm) && isValidEcMicroSiemens(ecUsCm);
+    ecValid = isfinite(ecUsCm) && ecUsCm >= MIN_EC && ecUsCm <= MAX_EC;
 }
 
 void HydroControl::updateRelayTimers() {
@@ -1195,7 +1195,7 @@ void HydroControl::checkAutoEC() {
         const unsigned long nowMs = millis();
         if (nowMs - lastEcNotReadyLog >= 60000UL) {
             lastEcNotReadyLog = nowMs;
-            Serial.println("⚠️ [AUTO EC] EC no listo (ventana pendiente o fuera de rango plausible)");
+            Serial.println("⚠️ [AUTO EC] EC no listo (ventana pendiente o lectura inválida)");
         }
         return;
     }
@@ -1215,8 +1215,8 @@ void HydroControl::checkAutoEC() {
     tickConsumoEcWindow();
 
     float ecForControl = ec;
-    // Telemetría acepta 0–10000; el dosaje Auto EC exige 100–10000 aunque RELAX=1.
-    if (!isValidEcMicroSiemens(ec)) {
+    // Auto EC dosifica con la misma ventana de telemetría: 0–10000, también < 100.
+    if (!isValidEcMicroSiemens(ecForControl)) {
         static unsigned long lastInvalidEcLog = 0;
         if (currentMillis - lastInvalidEcLog >= 60000) {
             lastInvalidEcLog = currentMillis;
