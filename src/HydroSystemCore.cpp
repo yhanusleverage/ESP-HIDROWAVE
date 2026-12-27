@@ -935,7 +935,7 @@ HydroSystemCore::~HydroSystemCore() {
 bool HydroSystemCore::begin() {
     Serial.println("🌱 Inicializando HydroSystemCore...");
 #if HIDRO_DEV_RELAX_SENSORS
-    Serial.println("[DEV] HIDRO_DEV_RELAX_SENSORS=1 — interlocks de sensor desactivados");
+    Serial.println("[DEV] HIDRO_DEV_RELAX_SENSORS=1 — telemetria parcial; Auto EC sigue exigiendo 100-10000");
 #endif
     
     if (systemReady) {

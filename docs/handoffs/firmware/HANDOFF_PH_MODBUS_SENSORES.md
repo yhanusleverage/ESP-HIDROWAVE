@@ -1,5 +1,7 @@
 # Handoff: pH Modbus RS485 + EC GPIO33 — ESP-HIDROWAVE
 
+**OBSOLETO para pines y EC.** El mapa actual está en [`HANDOFF_EC_MODBUS_100.md`](./HANDOFF_EC_MODBUS_100.md): DI=GPIO **26**, EC por RS485 addr **2**, GPIO 33 libre.
+
 **Fecha:** 2025-06-21  
 **Estado:** Implementación firmware completada — validación en banco/hardware con éxito reportado.  
 **Origen banco:** `SENSORE NOVOS/ESP-SENSORS/ESP-SENSORS-main/`  

@@ -36,8 +36,8 @@ AsyncTCP @ Core 1, stack 16 KB, prio 10           (mismo flag)
 | `HydroControl::update` | `src/HydroControl.cpp` | cada loop | CPU / I2C / ADC | — |
 | PCF niveles L1–L4 | `DiscreteLevelBank` / `pollDiscreteLevels` | 200 ms | I2C | `LEVEL_POLL_MS` |
 | PCF relés | `HydroControl` setRelay | event + timers | I2C | — |
-| EC analógico | `EcAnalogSensor.cpp` | sample 200 ms; ventana ~6 s | ADC/CPU | — |
-| pH Modbus RS485 | `PhModbusSensor.cpp` | ~6 s (con ventana EC) | UART/CPU **bloqueante** | — |
+| EC Modbus RS485 | `EcModbusSensor.cpp` | ventana ~6 s | UART/CPU **bloqueante** | addr 2 |
+| pH Modbus RS485 | `PhModbusSensor.cpp` | ~6 s (con ventana EC) | UART/CPU **bloqueante** | addr 1 |
 | YF-B5 ISR | `WaterFlowSensor.cpp` | por pulso (~≤200 Hz) | **IRQ** | GPIO4 |
 | Flow `tick` + filtro | `WaterFlowSensor` / bank | ventana 1 s | CPU bajo | `FLOW_*` |
 | `[FLOW]` serial | `HydroControl::update` | ~1 Hz | CPU/UART | `FLOW_SERIAL_DEBUG` |

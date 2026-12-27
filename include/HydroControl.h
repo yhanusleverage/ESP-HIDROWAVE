@@ -10,11 +10,12 @@
 #endif
 #include <PCF8574.h>
 #if USE_PH_MODBUS_SENSOR
+#include "Rs485Bus.h"
 #include "PhModbusSensor.h"
 #else
 #include "PHSensor.h"
 #endif
-#include "EcAnalogSensor.h"
+#include "EcModbusSensor.h"
 #include "DiscreteLevelBank.h"
 #include "Controller.h"  // ✅ Controller KP para controle automático de EC
 #include "EcDilutionController.h"
@@ -445,11 +446,12 @@ private:
 #endif
     PCF8574 pcf1, pcf2;
 #if USE_PH_MODBUS_SENSOR
+    Rs485Bus* rs485Bus;
     PhModbusSensor* phModbusSensor;
 #else
     phSensor* pHSensor;
 #endif
-    EcAnalogSensor* ecSensor;
+    EcModbusSensor* ecSensor;
     DiscreteLevelBank levelBank;
     
     // Status dos PCF8574

@@ -26,8 +26,8 @@ Temp agua = **pH Modbus** (`reg0`). GPIO4 **no** es DS18 en PCB: es **flujo**.
 |------------|-------|------------|-------|
 | J-LED | LED_STATUS | GPIO2 | Built-in / LED |
 | J-I2C | SDA / SCL / 3V3 / GND | 21 / 22 | PCF8574 ×2 (niveles + relés) |
-| J-RS485 | DI / DE_RE / RO + A/B/GND/5V | 23 / 32 / 34 | pH + temp agua |
-| J-EC | EC_ADC | GPIO33 | EC analógico |
+| J-RS485 | DI / DE_RE / RO + A/B/GND | 26 / 32 / 34 | pH addr 1 + EC addr 2 + temp agua |
+| J-EC | — | RS485 addr 2 | EC Modbus; GPIO33 libre |
 | **J-FLOW** | **YF-B5 5V / GND / signal** | **GPIO4** | **Divisor 10k serie + 20k GND → ~3.3 V** |
 | J-DHT | DHT22 (opcional) | GPIO15 | Ambiente |
 | — | GPIO35 | libre | EC diag / NC |
@@ -64,9 +64,9 @@ Firmware: `INPUT_PULLUP` + FALLING (paridad ESP-SENSORS). Idle sin flujo: **`lvl
 | **4** | **`FLOW_SENSOR_PIN`** | **YFB5** |
 | 15 | `DHT_PIN` | DHT opcional |
 | 21 / 22 | I2C | PCF8574 @ 0x20 (niveles) + 0x24 (relés) |
-| 23 / 32 / 34 | RS485 | pH Modbus |
+| 26 / 32 / 34 | RS485 | pH Modbus addr 1 + EC Modbus addr 2 |
 | 25 | `WATER_TEMP_PIN` | NC |
-| 33 | `TDS_PIN` | EC ADC |
+| 33 | `TDS_PIN` | Libre (EC ya no usa ADC) |
 | 35 | `EC_ADC_CMP_PIN` | Libre / diag |
 
 ### Conflictos
@@ -74,7 +74,7 @@ Firmware: `INPUT_PULLUP` + FALLING (paridad ESP-SENSORS). Idle sin flujo: **`lvl
 | No cablear | Por qué |
 |-----------|---------|
 | DS18 en GPIO4 | Pin = YFB5; OneWire OFF permanente |
-| Nivel NPN → 32/33 | RS485 / EC |
+| Nivel NPN → 32 | RS485 DE/RE |
 | 5 V directo al GPIO4 | Usar divisor 10k/20k → ~3.3 V |
 
 ---
@@ -91,8 +91,8 @@ ESP32 Core
   GPIO2       → LED
   GPIO4       → YF-B5 (divisor 10k/20k)
   GPIO21/22   → I2C
-  GPIO32/23/34 → RS485 pH (+ temp)
-  GPIO33      → EC ADC
+  GPIO26/32/34 → RS485 pH addr 1 + EC addr 2
+  GPIO33      → libre
 ```
 
 ---
@@ -100,8 +100,8 @@ ESP32 Core
 ## Checklist montaje
 
 - [ ] YF-B5 en **GPIO4** + divisor **10k/20k** (no 5 V directo)
-- [ ] RS485 23/32/34; EC 33; I2C 21/22
-- [ ] Sin DS18; sin niveles en 32/33
+- [ ] RS485 26/32/34; pH addr 1; EC addr 2; I2C 21/22
+- [ ] Sin DS18; sin niveles en GPIO 32
 - [ ] Monitor: `[FLOW] F=… valid=… lvl=…` con `FLOW_SERIAL_DEBUG=1`
 
 ## Relacionado

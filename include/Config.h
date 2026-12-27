@@ -297,7 +297,7 @@
 #define DHT_PIN 15                     // Sensor DHT22
 #define DHT_TYPE DHT22                 // Tipo do sensor DHT
 #define PH_PIN 35                      // legado: pH analógico ADC; con Modbus no se usa
-#define TDS_PIN 33                     // EC analógico (GPIO 33 — validado ESP-SENSORS)
+#define TDS_PIN 33                     // legado ADC EC; con Modbus GPIO 33 queda libre
 #define EC_SENSOR_ANALOG_PIN TDS_PIN
 #define PH_RS485_RX_PIN 34             // RO del módulo TTL-RS485
 #define PH_RS485_TX_PIN 26             // DI del módulo TTL-RS485 (era 23)
@@ -308,6 +308,12 @@
 #define PH_MODBUS_TEMP_SCALE 10.0f     // reg0 / 10 = temperatura °C
 #define PH_MODBUS_REG 0x0001           // reg1: pH (reg0 = temperatura)
 #define PH_MODBUS_SCALE 10.0f          // pH x10 (0.1 pH)
+/** EC Modbus: reg0 = calibracion x10; reg1 = EC medido x10. Addr distinta del pH. */
+#define EC_MODBUS_ADDR 2
+#define EC_MODBUS_CAL_REG 0x0000
+#define EC_MODBUS_REG 0x0001
+#define EC_MODBUS_SCALE 10.0f
+#define MODBUS_INTER_SLAVE_DELAY_MS 150UL
 /** Fase A: barrido Modbus al boot (1=activo). 0 en produccion: reg0=temp, reg1=pH ya confirmados. */
 #ifndef PH_MODBUS_DISCOVERY
 #define PH_MODBUS_DISCOVERY 0
@@ -325,7 +331,7 @@
 // #define TDS_RX_PIN 36
 // #define TDS_TX_PIN 17
 #define TEMP_PIN 4                     // Legacy DS18 — OBSOLETO; pin = YF-B5 (FLOW_SENSOR_PIN)
-// GPIO 32 = PH_RS485_DE_RE; GPIO 33 = EC analog — NO usar para niveles
+// GPIO 32 = PH_RS485_DE_RE; GPIO 33 libre (EC ahora por RS485 addr 2)
 
 #ifndef USE_PH_MODBUS_SENSOR
 #define USE_PH_MODBUS_SENSOR 1
@@ -539,14 +545,15 @@
 #define EC_MIN_PLAUSIBLE 100.0f
 #define EC_MAX_PLAUSIBLE 10000.0f
 #define MIN_EC 0.0f
-#define MAX_EC (EC_SENSOR_RANGE_US_CM * 1.1f)
+#define MAX_EC 10000.0f
 #define MIN_TEMP 0.0
 #define MAX_TEMP 50.0
 #define MIN_HUMIDITY 0.0
 #define MAX_HUMIDITY 100.0
 
 // ===== CONFIGURAÇÕES DOS SENSORES =====
-// EC analógico (EcAnalogSensor)
+// EC Modbus addr 2. Ventana de lectura: EC_BATCH_PERIOD_MS (~6 s).
+// Los defines ADC/K de abajo son legado; el lazo no los usa.
 #define ESP32_ADC_MAX_VOLTS 3.3f
 #if defined(ESP32) || defined(CONFIG_IDF_TARGET_ESP32)
 #define ESP32_ADC_CONFIGURE_PIN(pin)          \

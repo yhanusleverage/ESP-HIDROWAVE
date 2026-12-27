@@ -335,7 +335,7 @@ bool MqttClientWrapper::publishTelemetry(const MqttTelemetryReading& reading) {
         Serial.printf("[MQTT] ph omitted ? valid=%d value=%.3f\n",
                       reading.phValid ? 1 : 0, reading.ph);
     }
-    if (reading.ecValid && isValidEcMicroSiemens(reading.ec)) {
+    if (reading.ecValid && isfinite(reading.ec) && reading.ec >= MIN_EC && reading.ec <= MAX_EC) {
         const float ecRounded = round(reading.ec * 100.0) / 100.0;
         doc["ec"] = ecRounded;
     } else if (!reading.ecValid) {

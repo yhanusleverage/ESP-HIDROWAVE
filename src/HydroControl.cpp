@@ -136,6 +136,7 @@ HydroControl::HydroControl()
     ecGainLearnedCallbackUserData = nullptr;
     tankProcedureHoldCount = 0;
 #if USE_PH_MODBUS_SENSOR
+    rs485Bus = nullptr;
     phModbusSensor = nullptr;
 #else
     pHSensor = nullptr;
@@ -235,8 +236,8 @@ HydroControl::HydroControl()
  * 2. Escanear dispositivos I2C (debug)
  * 3. DS18/OneWire — OFF permanente (HIDRO_ENABLE_DS18B20_FALLBACK=0); GPIO4 = YF-B5
  * 4. Temp agua producción = Modbus pH reg0
- * 5. pHSensor / PhModbusSensor
- * 6. ecSensor = new EcAnalogSensor() - Sensor EC analógico
+ * 5. Rs485Bus + PhModbusSensor
+ * 6. ecSensor = new EcModbusSensor() - Sensor EC Modbus RS485
  * 7. DiscreteLevelBank — L1-L4 vía PCF I2C (sin XKR GPIO)
  * 8. delay(100) - Estabilizar barramento I2C
  * 9. pcf1.begin(0xFF) - PCF8574 niveles — NUNCA begin(false) (= write 0x00)
@@ -291,15 +292,17 @@ bool HydroControl::begin() {
 #endif
 
 #if USE_PH_MODBUS_SENSOR
-    phModbusSensor = new PhModbusSensor(PH_RS485_RX_PIN,
-                                        PH_RS485_TX_PIN,
-                                        PH_RS485_DE_RE_PIN,
-                                        PH_MODBUS_BAUD,
+    rs485Bus = new Rs485Bus(PH_RS485_RX_PIN,
+                            PH_RS485_TX_PIN,
+                            PH_RS485_DE_RE_PIN,
+                            PH_MODBUS_BAUD);
+    rs485Bus->begin();
+    phModbusSensor = new PhModbusSensor(*rs485Bus,
                                         PH_MODBUS_ADDR,
                                         PH_MODBUS_REG,
                                         PH_MODBUS_SCALE);
     phModbusSensor->begin();
-    Serial.println("[pH] Modbus RS485 iniciado (RO=34 DI=26 DE/RE=32)");
+    Serial.println("[pH] Modbus RS485 iniciado (RO=34 DI=26 DE/RE=32 addr=1)");
 #else
     pHSensor = new phSensor();
     pHSensor->calibrate(2.56, 3.3, 2.05, false);
@@ -307,11 +310,16 @@ bool HydroControl::begin() {
     ESP32_ADC_CONFIGURE_PIN(PH_PIN);
 #endif
 
-    // Inicializar sensor EC
-    ESP32_ADC_CONFIGURE_PIN(EC_SENSOR_ANALOG_PIN);
-    ecSensor = new EcAnalogSensor(EC_SENSOR_ANALOG_PIN, TDS_VREF, TDS_CALIBRATION_FACTOR);
+#if USE_PH_MODBUS_SENSOR
+    // Inicializar sensor EC Modbus (mismo bus RS485, addr 2)
+    ecSensor = new EcModbusSensor(*rs485Bus,
+                                  EC_MODBUS_ADDR,
+                                  EC_MODBUS_REG,
+                                  EC_MODBUS_SCALE);
     ecSensor->begin();
+    Serial.println("[EC] Modbus RS485 iniciado (addr=2 reg0=cal reg1=EC)");
     loadEcCalibrationFromNVS();
+#endif
 
     // K = 396/ppl (datasheet). ppl se calibra con volumen real (balde), nunca con EC post-dilución.
     const float nominalPpl = FLOW_PULSES_PER_LITER;
@@ -806,12 +814,14 @@ void HydroControl::updateSensors() {
                     temperature = NAN;
                 }
             }
+            delay(MODBUS_INTER_SLAVE_DELAY_MS);
 #endif
-            const float ecReading = ecSensor->ecMeanMicrosiemensPerCm();
-            const float pinMv = ecSensor->lastPinVolts() * 1000.0f;
+            const float ecReading = ecSensor->readEC();
+            const uint16_t ecRaw = ecSensor->lastRawEc();
             bool windowEcValid = false;
-            if (isfinite(ecReading) && ecReading >= MIN_EC && ecReading <= MAX_EC &&
-                isValidEcMicroSiemens(ecReading)) {
+            // Lectura Modbus válida aunque la sonda esté al aire (~15 µS/cm).
+            // El dosaje Auto EC sigue exigiendo isValidEcMicroSiemens (100–10000).
+            if (isfinite(ecReading) && ecReading >= MIN_EC && ecReading <= MAX_EC) {
                 ec = ecReading;
                 ecValid = true;
                 windowEcValid = true;
@@ -838,21 +848,19 @@ void HydroControl::updateSensors() {
             }
 #endif
 
-            static float lastLogMv = -1.0f;
             static float lastLogEc = -1.0f;
             static unsigned long lastEcWindowLogMs = 0;
-            const bool mvChanged = lastLogMv < 0.0f ||
-                fabsf(pinMv - lastLogMv) > fmaxf(50.0f, lastLogMv * 0.05f);
             const bool ecChanged = lastLogEc < 0.0f ||
                 (isfinite(ecReading) && lastLogEc >= 0.0f &&
                  fabsf(ecReading - lastLogEc) > fmaxf(50.0f, lastLogEc * 0.05f));
             const bool timeDue = (nowMs - lastEcWindowLogMs) >= 30000UL;
-            if (mvChanged || ecChanged || timeDue) {
+            if (ecChanged || timeDue) {
                 lastEcWindowLogMs = nowMs;
-                lastLogMv = pinMv;
                 lastLogEc = isfinite(ecReading) ? ecReading : -1.0f;
-                Serial.printf("[EC WINDOW] mV=%.0f ec=%.0f valid=%d\n",
-                    pinMv,
+                Serial.printf("[EC WINDOW] reg0=%u cal=%.1f reg1=%u ec=%.1f valid=%d\n",
+                    static_cast<unsigned>(ecSensor->lastReg0Raw()),
+                    ecSensor->lastCalEc(),
+                    static_cast<unsigned>(ecRaw),
                     isfinite(ecReading) ? ecReading : -1.0f,
                     windowEcValid ? 1 : 0);
             }
@@ -1207,7 +1215,7 @@ void HydroControl::checkAutoEC() {
     tickConsumoEcWindow();
 
     float ecForControl = ec;
-#if !HIDRO_DEV_RELAX_SENSORS
+    // Telemetría acepta 0–10000; el dosaje Auto EC exige 100–10000 aunque RELAX=1.
     if (!isValidEcMicroSiemens(ec)) {
         static unsigned long lastInvalidEcLog = 0;
         if (currentMillis - lastInvalidEcLog >= 60000) {
@@ -1216,7 +1224,6 @@ void HydroControl::checkAutoEC() {
         }
         return;
     }
-#endif
 
     const bool consumoArmed = consumoEc24hDilutePending;
     const bool overshoot =
@@ -3910,44 +3917,12 @@ int HydroControl::getPhNextCheckInSec() const {
     return (int)((checkInterval - elapsed) / 1000UL);
 }
 
-namespace {
-constexpr const char* EC_SENSOR_NVS_NS = "ec_sensor";
-constexpr const char* EC_SENSOR_CAL_K_KEY = "cal_k";
-}  // namespace
-
 void HydroControl::loadEcCalibrationFromNVS() {
-    if (!ecSensor) {
-        return;
-    }
-    Preferences prefs;
-    if (!prefs.begin(EC_SENSOR_NVS_NS, true)) {
-        return;
-    }
-    const float k = prefs.getFloat(EC_SENSOR_CAL_K_KEY, TDS_CALIBRATION_FACTOR);
-    prefs.end();
-    if (k > 0.0f && k <= 10.0f) {
-        ecSensor->setCalibrationFactor(k);
-        Serial.printf("[EC] K cargado de NVS: %.4f\n", k);
-    }
+    Serial.println("[EC] Modbus: calibracion en el transmisor; NVS K analogico ignorado.");
 }
 
 void HydroControl::saveEcCalibrationToNVS() {
-    if (!ecSensor) {
-        return;
-    }
-    Preferences prefs;
-    if (!prefs.begin(EC_SENSOR_NVS_NS, false)) {
-        Serial.println("[EC] Error abriendo NVS para guardar K");
-        return;
-    }
-    const float k = ecSensor->calibrationFactor();
-    const bool ok = prefs.putFloat(EC_SENSOR_CAL_K_KEY, k);
-    prefs.end();
-    if (ok) {
-        Serial.printf("[EC] K guardado en NVS: %.4f\n", k);
-    } else {
-        Serial.println("[EC] Error guardando K en NVS");
-    }
+    Serial.println("[EC] Modbus: no se guarda factor K analogico.");
 }
 
 void HydroControl::saveTDSCalibration() {
@@ -5029,24 +5004,22 @@ bool HydroControl::processEcSerialCommand(const String& command) {
         return false;
     }
     if (command == "EC CAL 1413") {
-        Serial.println("[EC] Iniciando calibracion con solucion 1413 uS/cm...");
-        const bool ok = calibrateTDSWithSolution1413();
-        Serial.println(ok ? "[EC] Calibracion OK" : "[EC] Calibracion fallida");
+        Serial.println("[EC] Modbus: calibrar 1413 uS/cm en el transmisor, no en el ESP32.");
         return true;
     }
     if (command.startsWith("EC K ")) {
-        const float k = command.substring(5).toFloat();
-        setTDSCalibrationFactor(k);
-        Serial.printf("[EC] Factor K aplicado: %.4f\n", getTDSCalibrationFactor());
+        Serial.println("[EC] Modbus: no usa factor K analogico.");
         return true;
     }
     if (command == "EC STATUS") {
-        Serial.printf("[EC] GPIO=%u K=%.4f Vmax=%.2f EC=%.0f uS/cm valid=%s\n",
-                        EC_SENSOR_ANALOG_PIN,
-                        getTDSCalibrationFactor(),
-                        getTDSVRef(),
-                        ec,
-                        ecValid ? "yes" : "no");
+        Serial.printf("[EC] addr=%u reg0=%u cal=%.1f reg1=%u EC=%.1f uS/cm valid=%s err=0x%02X\n",
+                        static_cast<unsigned>(EC_MODBUS_ADDR),
+                        static_cast<unsigned>(ecSensor->lastReg0Raw()),
+                        ecSensor->lastCalEc(),
+                        static_cast<unsigned>(ecSensor->lastReg1Raw()),
+                        isfinite(ec) ? ec : -1.0f,
+                        ecValid ? "yes" : "no",
+                        ecSensor->lastError());
         return true;
     }
     return false;
