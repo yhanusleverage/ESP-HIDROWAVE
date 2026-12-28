@@ -22,7 +22,7 @@ static String resolveSlaveEspAction(const String& action, const String& commandM
     String modeLower = commandMode;
     modeLower.toLowerCase();
     if (modeLower == "timed_on" || modeLower == "timed_off" || modeLower == "cycle" ||
-        modeLower == "cycle_stop") {
+        modeLower == "cycle_off" || modeLower == "cycle_stop") {
         return modeLower;
     }
     return action;
@@ -62,6 +62,7 @@ struct SlaveCycleSlot {
     uint8_t mac[6];
     uint8_t relay;
     uint8_t used;
+    uint8_t startOn;
     uint32_t onSec;
     uint32_t offSec;
 };
@@ -109,7 +110,7 @@ int findSlaveCycleSlot(const uint8_t *mac, int relay, bool create) {
 }  // namespace
 
 void MasterSlaveManager::rememberSlaveCycle(const uint8_t *macAddress, int relayNumber, int onSec,
-                                            int offSec) {
+                                            int offSec, bool startOn) {
     if (onSec < 1 || offSec < 1) {
         return;
     }
@@ -122,11 +123,13 @@ void MasterSlaveManager::rememberSlaveCycle(const uint8_t *macAddress, int relay
     memcpy(slot.mac, macAddress, 6);
     slot.relay = static_cast<uint8_t>(relayNumber);
     slot.used = 1;
+    slot.startOn = startOn ? 1 : 0;
     slot.onSec = static_cast<uint32_t>(onSec);
     slot.offSec = static_cast<uint32_t>(offSec);
     saveSlaveCyclesToNvs();
-    Serial.printf("[CYCLE] guardado %s R%d on=%ds off=%ds\n",
-                  ESPNowController::macToString(macAddress).c_str(), relayNumber, onSec, offSec);
+    Serial.printf("[CYCLE] guardado %s R%d on=%ds off=%ds start=%s\n",
+                  ESPNowController::macToString(macAddress).c_str(), relayNumber, onSec, offSec,
+                  startOn ? "ON" : "OFF");
 }
 
 void MasterSlaveManager::forgetSlaveCycle(const uint8_t *macAddress, int relayNumber) {
@@ -152,8 +155,9 @@ void MasterSlaveManager::rearmSlaveCycles(const uint8_t *macAddress) {
         Serial.printf("[CYCLE] rearme %s R%d on=%us off=%us\n",
                       ESPNowController::macToString(macAddress).c_str(), slot.relay, slot.onSec,
                       slot.offSec);
-        sendRelayCommandToSlave(macAddress, slot.relay, "cycle", static_cast<int>(slot.onSec), 0,
-                                false, static_cast<int>(slot.offSec), "cycle");
+        const char *mode = slot.startOn ? "cycle" : "cycle_off";
+        sendRelayCommandToSlave(macAddress, slot.relay, mode, static_cast<int>(slot.onSec), 0, false,
+                                static_cast<int>(slot.offSec), mode);
     }
 }
 
@@ -1791,9 +1795,18 @@ void MasterSlaveManager::processRelayStatusReceived(const uint8_t* senderMac, in
             
             slave->relayStates[relayNumber].state = state;
             slave->relayStates[relayNumber].hasTimer = hasTimer;
-            slave->relayStates[relayNumber].remainingTime = remainingTime;
+            slave->relayStates[relayNumber].remainingTime =
+                remainingTime > 0 ? static_cast<uint16_t>(remainingTime > 65535 ? 65535 : remainingTime)
+                                  : 0;
             slave->relayStates[relayNumber].lastUpdate = millis();
             slave->relayStates[relayNumber].name = "Relé " + String(relayNumber);
+#if ENABLE_HMI_UART
+            if (oldState != state) {
+                if (HmiUartBridge* hmi = HmiUartBridge::activeInstance()) {
+                    hmi->notifyRelayState(senderMac, relayNumber, state, hasTimer, remainingTime);
+                }
+            }
+#endif
             
             // ✅ CRÍTICO: Atualizar Supabase (fonte única de verdade)
             // Solo actualizar si no estamos procesando ALL_RELAYS_STATUS (evitar spam)
@@ -2616,7 +2629,13 @@ void MasterSlaveManager::processRelayCommandAck(const RelayCommandAck& ack, cons
     /* Bit real al HMI. El JSON grande de slaves no se rearma en cada ACK. */
     if (ack.relayNumber < 8) {
         if (HmiUartBridge* hmi = HmiUartBridge::activeInstance()) {
-            hmi->notifyRelayState(senderMac, ack.relayNumber, currentState);
+            bool hasTimer = false;
+            int remainingTime = 0;
+            if (slave && ack.relayNumber < 8) {
+                hasTimer = slave->relayStates[ack.relayNumber].hasTimer;
+                remainingTime = slave->relayStates[ack.relayNumber].remainingTime;
+            }
+            hmi->notifyRelayState(senderMac, ack.relayNumber, currentState, hasTimer, remainingTime);
         }
     }
 #endif

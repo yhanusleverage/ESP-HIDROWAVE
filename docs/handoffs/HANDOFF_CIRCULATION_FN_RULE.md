@@ -61,3 +61,5 @@ Se a regra já existia e o operador a ativou, a tipagem **preserva** `enabled`.
 - La web puede mostrar la regla tipada mientras la NVS del master está vacía. La puerta de Auto EC mira la NVS, no la fila de la web.
 
 Contrato del lazo que depende de esta puerta: [DILUCION_AUTO_COMPONENTE.md](../../../HIDROWAVE-main/docs/engineering/DILUCION_AUTO_COMPONENTE.md).
+
+Boot 27 dic 2026: SPIFFS ignoró `fn_recirculacao_continua` y reescribió `/rules.json`. Punto de retorno y arreglo: [HANDOFF_SPIFFS_RECIRC_BOOT_27DEC2026.md](HANDOFF_SPIFFS_RECIRC_BOOT_27DEC2026.md).

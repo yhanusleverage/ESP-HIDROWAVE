@@ -454,7 +454,7 @@ uint32_t RelayCoordinator::requestActuation(
     if (action == RelayActuationAction::Toggle) {
         actionStr = "toggle";
     }
-    if (commandMode == "cycle" || commandMode == "cycle_stop") {
+    if (commandMode == "cycle" || commandMode == "cycle_off" || commandMode == "cycle_stop") {
         actionStr = commandMode;
     }
 
@@ -544,7 +544,7 @@ uint32_t RelayCoordinator::actuateSlave(
     const char* pathRuleId) {
     RelayTarget target = RelayTarget::remote(mac, relay);
     RelayActuationAction act = RelayActuationAction::Toggle;
-    if (action == "on" || action == "timed_on" || action == "cycle") {
+    if (action == "on" || action == "timed_on" || action == "cycle" || action == "cycle_off") {
         act = RelayActuationAction::On;
     } else if (action == "off" || action == "cycle_stop") {
         act = RelayActuationAction::Off;

@@ -349,7 +349,8 @@ public:
                                      int cycleOffDuration = 0, const String& commandMode = "");
 
     /** Ciclo ON/OFF del esclavo. Sobrevive sin HMI y se reenvía al volver ONLINE. */
-    void rememberSlaveCycle(const uint8_t* macAddress, int relayNumber, int onSec, int offSec);
+    void rememberSlaveCycle(const uint8_t* macAddress, int relayNumber, int onSec, int offSec,
+                            bool startOn = true);
     void forgetSlaveCycle(const uint8_t* macAddress, int relayNumber);
     void rearmSlaveCycles(const uint8_t* macAddress);
 

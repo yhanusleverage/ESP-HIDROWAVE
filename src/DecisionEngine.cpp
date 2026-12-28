@@ -64,6 +64,25 @@ bool evaluateWaterLevelCondition(const RuleCondition& condition, const SystemSta
     }
 }
 
+/** Solo para `rule_json` string (sobre MQTT). 4 KB truncaba Full recharge. */
+size_t nestedRuleJsonCapacity(size_t rawLen) {
+    size_t cap = rawLen + (rawLen / 2) + 1024;
+    if (cap < 24576) {
+        cap = 24576;
+    }
+    const uint32_t maxAlloc = ESP.getMaxAllocHeap();
+    if (maxAlloc > 1024 && cap + 512 > maxAlloc) {
+        size_t minCap = rawLen + (rawLen / 2) + 512;
+        if (minCap < 2048) {
+            minCap = 2048;
+        }
+        if (minCap + 512 <= maxAlloc) {
+            cap = minCap;
+        }
+    }
+    return cap;
+}
+
 bool finishRuleActuation(const String& rule_id, const char* act, int relay,
                          uint32_t heapBefore, bool ok) {
     const uint32_t heapAfter = ESP.getFreeHeap();
@@ -236,23 +255,40 @@ bool DecisionEngine::loadRulesFromFile(const String& filename) {
     raw[nread] = '\0';
     file.close();
 
+    // ArduinoJson 6.21 necesita más bytes que el archivo (slots + strings).
+    // No recortar cap a maxAlloc: un documento corto devuelve NoMemory y el
+    // purge antiguo borraba reglas vivas de SPIFFS.
     size_t cap = nread + (nread / 2) + 1024;
     if (cap < 4096) {
         cap = 4096;
     }
+    const uint32_t heapNow = ESP.getFreeHeap();
     const uint32_t maxAlloc = ESP.getMaxAllocHeap();
-    if (maxAlloc > 6144 && cap + 1536 > maxAlloc) {
-        cap = static_cast<size_t>(maxAlloc) - 1536;
-    }
+    Serial.printf("[DE] rules.json nread=%u cap=%u heap=%u maxAlloc=%u\n",
+                  static_cast<unsigned>(nread), static_cast<unsigned>(cap),
+                  static_cast<unsigned>(heapNow), static_cast<unsigned>(maxAlloc));
     DynamicJsonDocument doc(cap);
-    const DeserializationError error = deserializeJson(doc, raw);
-    free(raw);
-    
-    if (error) {
-        Serial.println("❌ Erro ao parsear JSON das regras: " + String(error.c_str()));
+    if (doc.capacity() == 0) {
+        free(raw);
+        Serial.printf("❌ [DE] rules.json sin documento JSON cap=%u maxAlloc=%u — SPIFFS intacto\n",
+                      static_cast<unsigned>(cap), static_cast<unsigned>(maxAlloc));
         return false;
     }
-    
+    const DeserializationError error = deserializeJson(doc, raw);
+    free(raw);
+
+    if (error) {
+        Serial.println("❌ Erro ao parsear JSON das regras: " + String(error.c_str()));
+        Serial.println("❌ [DE] rules.json no cargado — SPIFFS intacto");
+        return false;
+    }
+    if (doc.overflowed()) {
+        Serial.printf("❌ [DE] rules.json overflow mem=%u nread=%u cap=%u — SPIFFS intacto\n",
+                      static_cast<unsigned>(doc.memoryUsage()),
+                      static_cast<unsigned>(nread), static_cast<unsigned>(cap));
+        return false;
+    }
+
     rules.clear();
     ScriptRunnerManager::instance().clear();
     TankProcedureFsmManager::instance().clear();
@@ -274,22 +310,24 @@ bool DecisionEngine::loadRulesFromFile(const String& filename) {
             }
         } else {
             skipped++;
-            Serial.printf("⚠️ Regra SPIFFS corrompida/ignorada id=%s\n", peekId);
+            Serial.printf(
+                "⚠️ Regra SPIFFS ignorada id=%s cond=%d conds=%d script=%d actions=%d rule_json=%d heap=%u maxAlloc=%u\n",
+                peekId,
+                rule_json.containsKey("condition") ? 1 : 0,
+                rule_json.containsKey("conditions") ? 1 : 0,
+                rule_json.containsKey("script") ? 1 : 0,
+                rule_json.containsKey("actions") ? 1 : 0,
+                rule_json.containsKey("rule_json") ? 1 : 0,
+                static_cast<unsigned>(ESP.getFreeHeap()),
+                static_cast<unsigned>(ESP.getMaxAllocHeap()));
         }
     }
 
     Serial.printf("📋 %d regras carregadas do arquivo", rules.size());
     if (skipped > 0) {
-        Serial.printf(" (%d ignoradas)", skipped);
+        Serial.printf(" (%d ignoradas, SPIFFS intacto)", skipped);
     }
     Serial.println();
-
-    // Purga entradas mortas (ex.: RULE_* sem actions) para o próximo boot ficar limpo
-    if (skipped > 0) {
-        if (saveRulesToFile(filename)) {
-            Serial.println("🧹 SPIFFS /rules.json reescrito sem regras inválidas");
-        }
-    }
     return true;
 }
 
@@ -1256,29 +1294,55 @@ bool DecisionEngine::parseRuleFromJSON(const JsonObject& json_rule, DecisionRule
     rule.safety_checks.clear();
 
     // rule_json pode ser objeto, string JSON, ou ausente.
-    // NUNCA substituir rule_body por null se rule_json existir mas for inválido.
-    // 4k truncaba Full recharge (2 while + MAC) → infer fallaba → ScriptRunner.
-    DynamicJsonDocument nestedRuleJson(24576);
+    // SPIFFS plano no trae rule_json: no reservar 24 KB en cada regla.
+    // Si rule_json existe y no se abre, NO usar el sobre: el sobre no tiene actions.
+    size_t nestedCap = 0;
+    const char* nestedRaw = nullptr;
+    if (json_rule.containsKey("rule_json")) {
+        JsonVariant rjPeek = json_rule["rule_json"];
+        if (rjPeek.is<const char*>() || rjPeek.is<String>()) {
+            nestedRaw = rjPeek.as<const char*>();
+            if (nestedRaw && nestedRaw[0]) {
+                nestedCap = nestedRuleJsonCapacity(strlen(nestedRaw));
+            }
+        }
+    }
+    DynamicJsonDocument nestedRuleJson(nestedCap);
     JsonObject rule_body = json_rule;
     if (json_rule.containsKey("rule_json")) {
         JsonVariant rj = json_rule["rule_json"];
         if (rj.is<JsonObject>()) {
             JsonObject obj = rj.as<JsonObject>();
-            if (!obj.isNull()) {
-                rule_body = obj;
-            } else {
+            if (obj.isNull()) {
                 Serial.println("❌ [DE] parseRule: rule_json objeto nulo (heap/JSON?)");
+                return false;
             }
+            rule_body = obj;
         } else if (rj.is<const char*>() || rj.is<String>()) {
-            const char* raw = rj.as<const char*>();
-            if (raw && raw[0]) {
-                DeserializationError nestErr = deserializeJson(nestedRuleJson, raw);
-                if (nestErr) {
-                    Serial.printf("❌ [DE] parseRule: rule_json string parse: %s\n", nestErr.c_str());
-                } else {
-                    rule_body = nestedRuleJson.as<JsonObject>();
-                }
+            if (!nestedRaw || !nestedRaw[0]) {
+                Serial.println("❌ [DE] parseRule: rule_json string vacía");
+                return false;
             }
+            if (nestedRuleJson.capacity() == 0) {
+                Serial.printf("❌ [DE] parseRule: rule_json string sin heap cap=%u maxAlloc=%u\n",
+                              static_cast<unsigned>(nestedCap),
+                              static_cast<unsigned>(ESP.getMaxAllocHeap()));
+                return false;
+            }
+            DeserializationError nestErr = deserializeJson(nestedRuleJson, nestedRaw);
+            if (nestErr || nestedRuleJson.overflowed()) {
+                Serial.printf("❌ [DE] parseRule: rule_json string parse: %s overflow=%d\n",
+                              nestErr.c_str(), nestedRuleJson.overflowed() ? 1 : 0);
+                return false;
+            }
+            rule_body = nestedRuleJson.as<JsonObject>();
+            if (rule_body.isNull()) {
+                Serial.println("❌ [DE] parseRule: rule_json string no es objeto");
+                return false;
+            }
+        } else {
+            Serial.println("❌ [DE] parseRule: rule_json tipo no soportado");
+            return false;
         }
     }
 
@@ -1363,7 +1427,11 @@ bool DecisionEngine::parseRuleFromJSON(const JsonObject& json_rule, DecisionRule
     }
 
     if (!gotCondition) {
-        Serial.println("❌ [DE] parseRule: sem condition/conditions/script/actions");
+        Serial.printf(
+            "❌ [DE] parseRule: sem condition/conditions/script/actions id=%s body_cond=%d body_actions=%d\n",
+            rule.id.c_str(),
+            rule_body.containsKey("condition") ? 1 : 0,
+            rule_body.containsKey("actions") ? 1 : 0);
         return false;
     }
 

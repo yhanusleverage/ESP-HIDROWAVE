@@ -29,7 +29,8 @@ Baud **115200**, 8N1. UART del Master: **Serial1** (`HmiUartBridge.cpp`).
 | `telemetry` | Cada ~2 s | `ph`, `ec`, `temp_agua` (solo si lectura válida/fresca); **siempre** `ph_valid`, `ec_valid`, `temp_valid` (bool) |
 | `cmd_ack` | Tras cada comando de proceso | `action`, `ok`, `commandId` |
 | `sys_info` | Respuesta a `sys_info_req` | `device_id`, `cloud_ok`, `process_bridge`, snapshot provisión (`has_wifi`, `wifi_connected`, `ssid`, `password`, `email`, `device_name`, `location`) |
-| `slaves` | Respuesta a `slaves_req` | array `slaves[]` |
+| `slaves` | Respuesta a `slaves_req` | array `slaves[]`; cada relé Atlas lleva `on`, `tm`, `rem` (restante del ciclo/timer en el esclavo) |
+| `relay` | ACK o cambio de fase | `mac`, `relay`, `on`, `tm`, `rem` |
 | `wifi_config_ack` | Tras `wifi_config` | `ok` + `device_id` |
 
 **Nota EC congelada en HMI:** si `ec_valid=false`, el Master **omite** el campo `ec`. La HMI debe tratar `ec_valid==false` como dato no usable (mostrar `--` / stale) y **no** conservar el valor anterior marcándolo LIVE. Implementación HMI: `MasterLink` + `DataStore` (2026-09-20). Auditoría: [`UART_AUDIT_MATRIX.md`](UART_AUDIT_MATRIX.md) · paridad MVP: [`handoffs/HANDOFF_MVP_WEB_HMI_PARITY.md`](handoffs/HANDOFF_MVP_WEB_HMI_PARITY.md).

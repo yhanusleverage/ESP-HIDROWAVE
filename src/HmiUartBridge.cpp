@@ -237,25 +237,28 @@ void HmiUartBridge::sendSysInfo() {
     Serial.println(",\"process_bridge\":true}");
 }
 
-void HmiUartBridge::notifyRelayState(const uint8_t mac[6], int relay, bool on) {
+void HmiUartBridge::notifyRelayState(const uint8_t mac[6], int relay, bool on, bool hasTimer,
+                                    int remainingTime) {
     if (!ready_ || !mac || relay < 0 || relay > 7) {
         return;
     }
     char macStr[18];
     snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    StaticJsonDocument<96> doc;
+    StaticJsonDocument<160> doc;
     doc["t"] = "relay";
     doc["mac"] = macStr;
     doc["relay"] = relay;
     doc["on"] = on ? 1 : 0;
+    doc["tm"] = hasTimer ? 1 : 0;
+    doc["rem"] = remainingTime > 0 ? remainingTime : 0;
     emitJson(doc);
 }
 
 void HmiUartBridge::sendSlavesList() {
     /* Snapshot primero (mutex corto): JSON + rule-lock fuera del lock ESP-NOW.
      * Capacidad dedicada: Master+8 + varios Atlas+8 no caben fiable en kJsonCapacity=1536. */
-    static const size_t kSlavesJsonCapacity = 4096;
+    static const size_t kSlavesJsonCapacity = 5120;
     static const size_t kMaxSnap = 6;
     struct SlaveSnap {
         char mac[18];
@@ -263,6 +266,8 @@ void HmiUartBridge::sendSlavesList() {
         bool online;
         uint8_t numRelays;
         bool relayOn[8];
+        bool hasTimer[8];
+        uint16_t remaining[8];
     };
     SlaveSnap snaps[kMaxSnap];
     size_t snapCount = 0;
@@ -285,6 +290,8 @@ void HmiUartBridge::sendSlavesList() {
             s.numRelays = static_cast<uint8_t>(nr > 8 ? 8 : nr);
             for (uint8_t i = 0; i < s.numRelays; ++i) {
                 s.relayOn[i] = slave.relayStates[i].state;
+                s.hasTimer[i] = slave.relayStates[i].hasTimer;
+                s.remaining[i] = slave.relayStates[i].remainingTime;
             }
             ++snapCount;
         });
@@ -317,7 +324,7 @@ void HmiUartBridge::sendSlavesList() {
     JsonArray arr = doc.createNestedArray("slaves");
 
     auto fillRelays = [&](JsonObject o, const char* macStr, int numRelays, bool isLocal,
-                          const bool* onStates) {
+                          const bool* onStates, const bool* timerStates, const uint16_t* remStates) {
         JsonArray relays = o.createNestedArray("relays");
         for (int i = 0; i < numRelays; ++i) {
             JsonObject r = relays.createNestedObject();
@@ -327,6 +334,8 @@ void HmiUartBridge::sendSlavesList() {
                 return;
             }
             r["on"] = (onStates && onStates[i]) ? 1 : 0;
+            r["tm"] = (timerStates && timerStates[i]) ? 1 : 0;
+            r["rem"] = remStates ? remStates[i] : 0;
             char reason[16] = {};
             char label[24] = {};
             const bool locked =
@@ -350,7 +359,7 @@ void HmiUartBridge::sendSlavesList() {
     local["local"] = true;
     local["online"] = true;
     local["numRelays"] = 8;
-    fillRelays(local, "local", 8, true, localOn);
+    fillRelays(local, "local", 8, true, localOn, nullptr, nullptr);
 
     for (size_t i = 0; i < snapCount; ++i) {
         JsonObject o = arr.createNestedObject();
@@ -364,7 +373,8 @@ void HmiUartBridge::sendSlavesList() {
         o["local"] = false;
         o["online"] = snaps[i].online;
         o["numRelays"] = snaps[i].numRelays;
-        fillRelays(o, snaps[i].mac, snaps[i].numRelays, false, snaps[i].relayOn);
+        fillRelays(o, snaps[i].mac, snaps[i].numRelays, false, snaps[i].relayOn, snaps[i].hasTimer,
+                   snaps[i].remaining);
     }
 
     if (doc.overflowed()) {
@@ -374,6 +384,27 @@ void HmiUartBridge::sendSlavesList() {
     Serial.printf("[HMI UART] slaves_req atlas=%u trusted=%d mutex=%d\n",
                   static_cast<unsigned>(snapCount), trusted, mutexOk ? 1 : 0);
     emitJson(doc);
+
+    /* El restante del ciclo vive en el esclavo. Pedir estado fresco, sin bloquear el UART. */
+    static unsigned long lastStatusReqMs = 0;
+    const unsigned long nowMs = millis();
+    if (ctx_.masterManager && (lastStatusReqMs == 0 || (nowMs - lastStatusReqMs) >= 2000UL)) {
+        lastStatusReqMs = nowMs;
+        for (size_t i = 0; i < snapCount; ++i) {
+            if (!snaps[i].online) {
+                continue;
+            }
+            uint8_t mac[6] = {};
+            unsigned int b[6] = {};
+            if (sscanf(snaps[i].mac, "%02X:%02X:%02X:%02X:%02X:%02X",
+                       &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+                for (int k = 0; k < 6; ++k) {
+                    mac[k] = static_cast<uint8_t>(b[k]);
+                }
+                ctx_.masterManager->requestSlaveStatus(mac);
+            }
+        }
+    }
 }
 
 bool HmiUartBridge::isSlaveRelayAutomationLocked(const char* macStr, int relay,
@@ -1153,8 +1184,17 @@ bool HmiUartBridge::handleRelaySlave(JsonDocument& doc) {
     const int cycleOff = doc["cycleOff"] | 0;
     const char* mode = doc["mode"] | "";
     if (mode[0] == '\0' &&
-        (strcmp(state, "cycle") == 0 || strcmp(state, "cycle_stop") == 0)) {
+        (strcmp(state, "cycle") == 0 || strcmp(state, "cycle_stop") == 0 ||
+         strcmp(state, "cycle_off") == 0)) {
         mode = state;
+    }
+    int cycleStart = doc["cycleStart"] | 1;
+    if (strcmp(mode, "cycle_off") == 0 || strcmp(state, "cycle_off") == 0) {
+        cycleStart = 0;
+    }
+    if (cycleStart == 0 && (strcmp(mode, "cycle") == 0 || strcmp(mode, "cycle_off") == 0 ||
+                            strcmp(state, "cycle") == 0 || strcmp(state, "cycle_off") == 0)) {
+        mode = "cycle_off";
     }
     if (relay < 0 || relay >= 8) {
         return false;
@@ -1166,11 +1206,18 @@ bool HmiUartBridge::handleRelaySlave(JsonDocument& doc) {
                       macStr, relay, reason, label);
         return false;
     }
+    const char* slaveState = state;
+    if (strcmp(mode, "cycle_off") == 0) {
+        slaveState = "cycle_off";
+    } else if (strcmp(mode, "cycle") == 0) {
+        slaveState = "cycle";
+    }
     const uint32_t cmdId = ctx_.coordinator->actuateSlave(
-        RelayOwner::Manual, mac, relay, state, duration, 0, cycleOff, mode);
+        RelayOwner::Manual, mac, relay, slaveState, duration, 0, cycleOff, mode);
     if (cmdId != 0 && ctx_.masterManager) {
-        if (strcmp(mode, "cycle") == 0 && duration > 0 && cycleOff > 0) {
-            ctx_.masterManager->rememberSlaveCycle(mac, relay, duration, cycleOff);
+        if ((strcmp(mode, "cycle") == 0 || strcmp(mode, "cycle_off") == 0) && duration > 0 &&
+            cycleOff > 0) {
+            ctx_.masterManager->rememberSlaveCycle(mac, relay, duration, cycleOff, cycleStart != 0);
         } else if (strcmp(mode, "cycle_stop") == 0) {
             ctx_.masterManager->forgetSlaveCycle(mac, relay);
         }

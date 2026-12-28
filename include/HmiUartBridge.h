@@ -66,8 +66,9 @@ public:
      * MQTT pumps[].relay 0..5 → UART pumps[].relay 1..6 (paridad plant_cfg).
      */
     void publishPumpQty(const char* mqttJson, size_t length);
-    /** Un bit confirmado por RELAY-ACK. No reconstruye t:slaves. */
-    void notifyRelayState(const uint8_t mac[6], int relay, bool on);
+    /** Un bit confirmado por RELAY-ACK o por cambio de fase. No reconstruye t:slaves. */
+    void notifyRelayState(const uint8_t mac[6], int relay, bool on, bool hasTimer = false,
+                          int remainingTime = 0);
     /** Empuja el catálogo de nombres de relé al HMI. */
     void pushRelayCatalog();
     /** Empuja lista de reglas (fn_* primero) al HMI. */
